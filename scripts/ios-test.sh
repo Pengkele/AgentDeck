@@ -66,11 +66,19 @@ xcrun simctl install "$device" "$app"
 echo "Starting screen capture at $(date -u)"
 for color in light dark; do
   xcrun simctl ui "$device" appearance "$color"
-  for screen in inbox review projects team usage devices scan connection voice; do
+  for screen in inbox review organization members mascots projects team usage devices scan connection voice; do
     xcrun simctl launch --terminate-running-process "$device" com.pengkele.agentdeck.native \
       -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN -AgentXPreview -Screen "$screen"
     sleep 2
     xcrun simctl io "$device" screenshot "$shots/$color-$screen.png"
+    if [[ "$color" == "light" && ("$screen" == "organization" || "$screen" == "mascots") ]]; then
+      # Only original vector art and the synthetic project above are recorded.
+      xcrun simctl io "$device" recordVideo --codec=h264 "$shots/$screen.mp4" &
+      capture=$!
+      sleep 6
+      kill -INT "$capture" 2>/dev/null || true
+      wait "$capture" || true
+    fi
   done
 done
 xcrun simctl terminate "$device" com.pengkele.agentdeck.native || true

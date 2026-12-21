@@ -30,7 +30,7 @@ extension Snapshot {
         return WidgetActivity(
             project: Self.shortLabel(project, fallback: "项目"), phase: task.phase,
             role: member?.roleLabel ?? "", number: member?.number ?? 0, count: member?.count ?? 0,
-            title: Self.shortLabel(member?.title ?? "", fallback: ""),
+            title: Self.shortLabel(member?.nickname ?? "", fallback: Self.shortLabel(member?.title ?? "", fallback: "")),
             harness: member.map { Self.tool($0.harness) } ?? "",
             step: member?.stepLabel ?? "", round: member?.round ?? task.round,
             startedAt: member?.startedAt ?? task.updatedAt,

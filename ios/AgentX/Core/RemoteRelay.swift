@@ -238,7 +238,7 @@ struct RemoteRelay: Sendable {
             return id.utf8.count == 24 && id.utf8.allSatisfy {
                 (48...57).contains($0) || (97...102).contains($0)
             }
-        case ("POST", "tasks", "decision"):
+        case ("POST", "tasks", "decision"), ("GET", "tasks", "team"):
             guard let uuid = UUID(uuidString: id), uuid.uuidString.lowercased() == id else { return false }
             return (uuid.uuid.6 >> 4) == 4 && (uuid.uuid.8 >> 6) == 2
         default: return false

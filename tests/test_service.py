@@ -141,6 +141,9 @@ async def test_real_tls_to_decision_and_feedback(phone):
     assert len(team["members"]) == 4 and "members" not in task
     names = {(m["role"], m["number"]): m["nickname"] for m in team["members"]}
     assert len(set(names.values())) == 4 and all(m["nameCategory"] for m in team["members"])
+    assert task["tokenBreakdown"] and all(
+        row["nickname"] == names[row["role"], row["number"]] for row in task["tokenBreakdown"]
+    )
     assert not any(field in member for member in team["members"] for field in ("prompt", "instructions", "cwd"))
     await request("GET", "tasks/invalid/team", 404)
     await request("GET", "tasks/00000000-0000-4000-8000-000000000000/team", 404)

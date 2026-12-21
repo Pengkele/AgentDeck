@@ -11,7 +11,7 @@ struct AgentProgress: View {
         HStack(spacing: 7) {
             Image(systemName: "waveform")
                 .foregroundStyle(AXPalette.accent)
-            Text(activity.title.isEmpty ? activity.roleLabel : activity.title)
+            Text(activity.nickname ?? (activity.title.isEmpty ? activity.roleLabel : activity.title))
                 .lineLimit(1)
             Text("\(activity.number)/\(activity.count)")
                 .monospacedDigit()
@@ -34,7 +34,8 @@ struct TaskUsagePanel: View {
         let label = [
             "lead": "负责人", "supervisor": "监督", "scout": "调研", "executor": "执行", "acceptor": "验收"
         ][row.role] ?? "成员"
-        return "\(label) \(row.number) · \(toolName(row.harness))"
+        let seat = row.nickname.map { "\($0) · \(label) \(row.number)" } ?? "\(label) \(row.number)"
+        return "\(seat) · \(toolName(row.harness))"
     }
 
     var body: some View {

@@ -143,6 +143,7 @@ struct TaskTokenUsage: Codable, Hashable, Sendable {
     var model: String
     var tokens: Int
     var calls: Int
+    var nickname: String? = nil
 }
 
 struct TaskActivity: Codable, Hashable, Sendable {
@@ -154,6 +155,7 @@ struct TaskActivity: Codable, Hashable, Sendable {
     var step: String
     var round: Int
     var startedAt: Int
+    var nickname: String? = nil
 
     var roleLabel: String {
         switch role {

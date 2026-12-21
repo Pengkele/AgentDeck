@@ -119,11 +119,24 @@ class Service:
             self._last_scan = time.monotonic()
 
     def snapshot(self):
+        tasks = self.engine.tasks()
+        for item in tasks:
+            # Label only records already sent in the compact snapshot. The
+            # whole roster and job details stay behind the per-task GET.
+            visible = list(item.get("tokenBreakdown", ()))
+            if item.get("activity"):
+                visible.append(item["activity"])
+            for row in visible:
+                try:
+                    row["nickname"] = nickname(item["id"], row["role"], row["number"])[0]
+                except ValueError:
+                    # A legacy, unknown seat must not hide the entire device.
+                    continue
         return dict(
             deviceId=self.identity.device_id, name=self.identity.name, version=__version__,
             protocolVersion=PROTOCOL, updatedAt=int(time.time()), urls=self.urls,
             teamVersion=2, remote=self.remote.state(),
-            harnesses=list(self.tools.values()), tasks=self.engine.tasks(), usage=self.usage + self.engine.usage(),
+            harnesses=list(self.tools.values()), tasks=tasks, usage=self.usage + self.engine.usage(),
             projects=[dict(item, config=self.engine.config(key)) for key, item in self.projects.items()],
         )
 

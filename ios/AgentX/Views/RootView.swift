@@ -10,6 +10,8 @@ struct RootView: View {
             #if DEBUG && targetEnvironment(simulator)
             if AgentXPreview.screen == "connection", let device = store.devices.first {
                 NavigationStack { DeviceView(device: device) }
+            } else if AgentXPreview.screen == "mascots" {
+                AnimalGallery()
             } else if AgentXPreview.screen == "voice", let project = store.snapshot?.projects.first {
                 NewTaskView(project: project)
             } else {
@@ -122,6 +124,9 @@ private struct DeviceTabs: View {
             case "review":
                 tab = .inbox
                 inboxPath = [.work("plan")]
+            case "organization", "members":
+                tab = .inbox
+                inboxPath = [.work("working")]
             case let value:
                 if let target = AXTab(rawValue: value) { tab = target }
             }

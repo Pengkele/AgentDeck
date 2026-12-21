@@ -71,6 +71,16 @@ final class WidgetSummaryTests: XCTestCase {
         XCTAssertFalse(encoded.contains("tokenBreakdown"))
     }
 
+    func testSafeTaskNicknameMatchesTheTeamAndRetainsRole() {
+        var active = item("executing", at: 600, actorName: "缓存优化")
+        active.activity?.nickname = "王菲"
+        let widget = device([active]).widgetSummary(at: time)
+        XCTAssertEqual(widget.activity?.role, "执行")
+        XCTAssertEqual(widget.activity?.title, "王菲")
+        active.activity?.nickname = "https://private.invalid"
+        XCTAssertEqual(device([active]).widgetSummary(at: time).activity?.title, "缓存优化")
+    }
+
     func testWaitingAndLegacyTasksRetainUnknownUsage() throws {
         let plan = item("awaiting_plan", at: 700)
         let result = item("awaiting_result", at: 900)

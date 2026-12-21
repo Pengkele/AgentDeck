@@ -582,6 +582,30 @@ final class AgentStore: ObservableObject {
                          body: JSONEncoder().encode(["goal": goal]))
     }
 
+    // Team details are read only while requested by a task view. This read
+    // never locks approvals, cancels a state poll or changes the active route.
+    func loadTeam(for item: WorkItem) async throws -> TaskTeam {
+        try Task.checkCancellation()
+        guard let id = selectedID, let current = credentials[id], let state = snapshots[id] else {
+            throw AgentError.noDevice
+        }
+        let source = try channel(id)
+        let revision = pathRevision
+        let team = try await TaskTeam.read(for: item, in: state, deviceID: id) { path in
+            try await source.request(path, for: current, method: "GET")
+        }
+        try Task.checkCancellation()
+        guard selectedID == id, pathRevision == revision, activeRoute(id) == source.mode,
+              let latest = credentials[id], latest.token == current.token,
+              latest.device.fingerprint == current.device.fingerprint,
+              latest.mode == current.mode, latest.relayVersion == current.relayVersion,
+              latest.relayAccess == current.relayAccess, let updated = snapshots[id] else {
+            throw AgentError.stale
+        }
+        try TaskTeam.validate(item, in: updated, deviceID: id)
+        return team
+    }
+
     func decide(_ item: WorkItem, action: String, note: String = "") async throws {
         struct Decision: Encodable { let revision: Int; let action: String; let note: String }
         guard let id = selectedID, snapshot?.tasks.contains(item) == true else { throw AgentError.stale }

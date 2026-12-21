@@ -75,11 +75,11 @@ enum AgentXPreview {
                 revision: 8, updatedAt: now - 1560, createdAt: now - 3210, round: 2
             ),
             WorkItem(
-                id: "working", projectId: "atlas", goal: "优化项目索引更新速度",
-                phase: "verifying", plan: "只索引发生变更的文件。", report: "",
-                revision: 5, updatedAt: now - 3600, createdAt: now - 5400, round: 1,
-                activity: TaskActivity(role: "acceptor", number: 2, count: 3, title: "性能验收",
-                                       harness: "codex", step: "verify", round: 1, startedAt: now - 90),
+                id: "working", projectId: "magix", goal: "优化项目索引更新速度",
+                phase: "executing", plan: "只索引发生变更的文件，保留现有搜索排序和导出格式。", report: "",
+                revision: 5, updatedAt: now - 48, createdAt: now - 5400, round: 1,
+                activity: TaskActivity(role: "executor", number: 2, count: 3, title: "缓存优化",
+                                       harness: "codex", step: "execute", round: 1, startedAt: now - 90, nickname: "梅西"),
                 tokens: 18635
             )
         ]
@@ -93,7 +93,7 @@ enum AgentXPreview {
             Usage(harness: "agy", label: "5 小时", usedPercent: 17, resetsAt: now + 8100,
                   tokens: nil, cost: nil, detail: "Gemini")
         ]
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.1"
         return [Snapshot(
             deviceId: "00000000-0000-4000-8000-000000000000",
             name: "Studio PC", version: legacy ? "2.0.0" : version, protocolVersion: 1,
