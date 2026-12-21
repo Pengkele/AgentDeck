@@ -4,7 +4,7 @@
 
 AgentX 的任务在你自己的 Windows 电脑上运行。负责人和监督人把讨论收敛成一份方案。你在手机上批准后，执行人才能改动项目。负责人汇总测试结果，你可以验收或要求再改一轮。
 
-**Windows 2.1.2 和 iPhone 2.1.1** 可搭配使用。手机已有 2.1.1 时，只需在「设备」更新 Windows 服务。同一岗位配置多人后，遇到额度受限或连接故障，服务会自动请另一名成员接手。见[接替规则](docs/workflow.md#同岗位接替)。
+**AgentX 2.1.3 需要同时更新 Windows 和 iPhone 才能使用备用中继。** 专用站点无法访问时，可在手机上一键开启独立的[备用加密中继](docs/relay.md)。两端都能访问同一中继时，手机可以直接使用流量。服务也保留[同岗位接替](docs/workflow.md#同岗位接替)，遇到额度耗尽或断线时由其他成员继续。
 
 ![待办、方案审批、项目和团队分工](docs/preview/workflow.png)
 
@@ -12,12 +12,12 @@ AgentX 的任务在你自己的 Windows 电脑上运行。负责人和监督人�
 
 ## 第一次使用
 
-[下载 AgentX 2.1.2 安装合集](https://github.com/Pengkele/AgentDeck/releases/download/v2.1.2/AgentX-2.1.2.zip) · [查看最新正式版](https://github.com/Pengkele/AgentDeck/releases/latest)
+[下载 AgentX 2.1.3 安装合集](https://github.com/Pengkele/AgentDeck/releases/download/v2.1.3/AgentX-2.1.3.zip) · [查看最新正式版](https://github.com/Pengkele/AgentDeck/releases/latest)
 
-1. 在已经登录 Codex、Claude Code 或 Antigravity CLI 的电脑上，以普通用户身份双击 `AgentX-Windows-2.1.2.exe`。它会自动安装、注册当前用户登录启动项并打开一次性二维码。Windows 若弹出防火墙提示，只给可信网络授权。
-2. 用 Sideloadly 重签安装 iPhone 包。常规版用 `AgentX-2.1.1-Sideloadly.ipa`。需要桌面和锁屏组件、且签名支持扩展和 App Group 时选 `AgentX-2.1.1-Widgets.ipa`。iOS 最低版本为 17。覆盖 1.7 请保留原签名团队和实际 Bundle ID。旧云端任务不会导入。
+1. 在已经登录 Codex、Claude Code 或 Antigravity CLI 的电脑上，以普通用户身份双击 `AgentX-Windows-2.1.3.exe`。它会自动安装、注册当前用户登录启动项并打开一次性二维码。Windows 若弹出防火墙提示，只给可信网络授权。
+2. 用 Sideloadly 重签安装 iPhone 包。常规版用 `AgentX-2.1.3-Sideloadly.ipa`。需要桌面和锁屏组件、且签名支持扩展和 App Group 时选 `AgentX-2.1.3-Widgets.ipa`。iOS 最低版本为 17。覆盖安装请保留原签名团队和实际 Bundle ID，不要先卸载。1.7 的旧云端任务不会导入。
 3. 在同一可信网络中用 AgentX 扫码。配对码十分钟失效，重新双击同版本安装包可以再生成一个。每台电脑只接受一位手机持有者。手机可以添加多台电脑。
-4. 已配对、已预置中继的电脑会自动上线。手机和电脑都能访问专用中继时，手机只用流量即可，不要求同一 Wi-Fi 或 VPN。手机还没有中继授权时，可直连自动补齐，也可双击同版电脑安装包，用「设备 → 扫码连接或恢复外网」扫描外网码。点「测试外网」独立验证。详见[蜂窝、代理和 VPN](docs/relay.md)。公开安装包不含私人站点凭据。
+4. 打开「设备 → 这台电脑」。已预置的专用中继会在直连时自动配置。如果专用站点被拦截或未预置，可在直连时打开「备用加密中继」，阅读提示后点「开启并验证」。这项可选功能通过第三方 [ppng.io](https://ppng.io/) 转发端到端密文，对方可看到 IP、时间和传输量。关闭 Wi-Fi，点「测试外网」检查实际连接。详见[蜂窝、代理和 VPN](docs/relay.md)。
 5. 打开「项目」，选一个已识别的目录，保存团队与时限，提交目标。首次建议选有版本控制的小项目。若不希望模型主动消耗额度，请保持「自主调研」关闭。
 
 在 [Releases](https://github.com/Pengkele/AgentDeck/releases) 查看已发布的安装包。开发构建可从 [iOS](https://github.com/Pengkele/AgentDeck/actions/workflows/ios.yml) 和 [Windows](https://github.com/Pengkele/AgentDeck/actions/workflows/host.yml) 成功任务的附件取得。开发构建不等同于签名升级渠道的正式版。
@@ -47,7 +47,7 @@ AgentX 的任务在你自己的 Windows 电脑上运行。负责人和监督人�
 ## 连接和边界
 
 - Windows 端是当前用户的常驻进程。登录后启动、崩溃后重启，锁屏可运行。电脑关机、休眠、注销、断网期间不能调度。服务不修改系统电源策略。意外中断的写入需重新审批。
-- iPhone 通过固定证书的 HTTPS 连接电脑，不依赖浏览器登录或云端执行。局域网可直连。外出时可选专用中继或已接入的私网。中继只处理密文和必要的路由信息，Windows 主动向外连接。不要把端口映射到公网。
+- iPhone 通过固定证书的 HTTPS 连接电脑，不依赖浏览器登录或云端执行。局域网可直连。外出时可选专用中继、备用加密中继或已接入的私网。中继只处理密文和必要的路由信息，Windows 主动向外连接。不要把端口映射到公网。
 - 手机凭据存入钥匙串。配对意味着授予持有者调度这台电脑上已发现项目的权限。请保管二维码，避免接入不可信项目。模型供应商仍按电脑已有账号、API 和数据处理条款接收模型请求。模型返回的测试记录需要人工判断。
 - iOS 后台刷新和组件更新时间由系统调度，锁屏提醒可能延后。需要确认当前状态时打开应用。服务断线期间手机展示上次同步内容，禁用写操作。
 

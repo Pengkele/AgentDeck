@@ -48,6 +48,10 @@ Windows 2.1.2 沿用 protocolVersion 1 和 teamVersion 2。接替时，activity.
 
 仅直连允许 PUT /v1/remote，发送 {access:String}。automatic 表示取用 Windows 预置凭据，空串表示关闭。成功返回 {enabled:Bool,access:String?}，只在开启时向认证手机返回站点凭据。状态接口的 remote 支持 enabled、provisioned、autoDisabled、status、transportVersion 和 lastError。版本 1 保留原始直连开通通道，版本 2 用于已有配对的离线恢复。lastError 只含固定诊断文本。详见[中继与直连](relay.md)。
 
+2.1.3 增加仅限已配对直连的 PUT /v1/stream，发送及返回 {enabled:Bool}，按当前配对启停备用中继。remote 增加可选字段 streamEnabled 和 streamStatus（disabled、waiting、online 或 offline）。旧版缺少这两个字段时不能从该电脑上启用备用中继。enabled、status 和 transportVersion 仍描述专用站点。关闭全部远程连接会停止两条线路，重新配对后原授权失效。协议版本保持 1。
+
+备用通道不接收站点接入码。请求带随机 UUIDv4 和密文，回执仅含密文。请求和回执使用隔离的密钥与地址，校验请求 ID、消息方向和目标设备。有效期为 45 秒，主机在执行前持久化去重。切换线路只并发尝试读取状态，审批及其他写操作不会自动跨线路重发。
+
 以下写请求成功均返回 {ok:true}，随后重拉状态。配置必须在提交前保存。
 
 - PUT /v1/projects/{projectId}/config 请求体直接是 Config。
