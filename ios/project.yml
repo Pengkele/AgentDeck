@@ -19,6 +19,7 @@ targets:
     platform: iOS
     sources: [AgentX, Shared]
     settings:
+      TARGETED_DEVICE_FAMILY: "1"
       PRODUCT_BUNDLE_IDENTIFIER: com.pengkele.agentdeck.native
       AGENTX_APP_PLIST: Config/App.plist
       INFOPLIST_FILE: "$(AGENTX_APP_PLIST)"
@@ -30,6 +31,7 @@ targets:
     dependencies:
       - target: AgentX
     settings:
+      TARGETED_DEVICE_FAMILY: "1"
       PRODUCT_BUNDLE_IDENTIFIER: com.pengkele.agentdeck.native.Tests
       GENERATE_INFOPLIST_FILE: YES
 schemes:

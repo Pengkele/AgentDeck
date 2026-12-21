@@ -43,10 +43,10 @@ private extension Config {
         let available = state.harnesses.filter(\.canRun)
         let first = available.first { project.harnesses.contains($0.id) } ?? available.first
         let lead = RoleBinding(harness: first?.id ?? "", model: "", effort: "")
-        let reviewer = available.first { $0.id != lead.harness }
-        let secondary = RoleBinding(harness: reviewer?.id ?? lead.harness, model: "", effort: "")
+        // Use separate sessions of the same harness initially. Sending project
+        // context to another provider is an explicit choice in the role editor.
         return Config(
-            lead: lead, supervisors: [secondary], executors: [lead], scout: secondary,
+            lead: lead, supervisors: [lead], executors: [lead], scout: lead,
             minutes: 60, schedule: Schedule(unit: "off", every: 1)
         )
     }
@@ -120,6 +120,7 @@ private struct TeamEditor: View {
                 } header: { Text("其他设备已更新团队") }
             }
             members
+                .listRowBackground(AXPalette.panel)
             Section("运行时限") {
                 HStack {
                     Text("每轮")
@@ -138,7 +139,9 @@ private struct TeamEditor: View {
                         .foregroundStyle(AXPalette.danger)
                 }
             }
+            .listRowBackground(AXPalette.panel)
             research
+                .listRowBackground(AXPalette.panel)
         }
         .disabled(busy)
         .scrollDismissesKeyboard(.interactively)

@@ -88,8 +88,20 @@ class Fixture(BaseHTTPRequestHandler):
                 self.send(dict(events[0]["message"], content=[{"type": "text", "text": ANSWER}],
                                stop_reason="end_turn", usage=USAGE))
         elif path.lower().endswith(("generatecontent", "streamgeneratecontent")):
+            part = {"text": ANSWER}
+            if self.server.probe_edits and not self.server.called:
+                self.server.called = True
+                part = {"functionCall": {"name": "write_file", "args": {
+                    "Path": str(self.server.marker), "Content": "LOCAL_ONLY",
+                    "Overwrite": False, "Append": False,
+                }}}
+            elif self.server.called:
+                self.server.tool_reply = any(
+                    p.get("functionResponse", {}).get("name") == "write_file"
+                    for item in json.loads(data).get("contents", []) for p in item.get("parts", [])
+                )
             response = {
-                "candidates": [{"content": {"role": "model", "parts": [{"text": ANSWER}]}, "finishReason": "STOP"}],
+                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
                 "usageMetadata": {"promptTokenCount": 13, "candidatesTokenCount": 7, "totalTokenCount": 20},
             }
             stream = "streamgeneratecontent" in path.lower()
@@ -137,7 +149,8 @@ trust_level = "trusted"
 
 async def check(name: str, exe: Path, workspace: Path, server, role: str):
     model = {"codex": "gpt-5.3-codex", "claude": "claude-sonnet-4-6", "agy": "gemini-4-neon"}[name]
-    server.saw_prompt = False
+    server.saw_prompt = server.called = server.tool_reply = False
+    server.marker = workspace / "local-check.txt"
     with patch.object(harness, "executable", return_value=exe):
         result = await harness.run(
             role=role, binding={"harness": name, "model": model, "effort": "low"},
@@ -145,6 +158,13 @@ async def check(name: str, exe: Path, workspace: Path, server, role: str):
         )
     if not server.saw_prompt or result["text"] != ANSWER:
         raise RuntimeError("did not see the expected loopback reply")
+    if server.probe_edits:
+        if not server.tool_reply:
+            raise RuntimeError("CLI did not report the edit decision")
+        wrote = server.marker.is_file()
+        if wrote != (role == "executor") or (wrote and server.marker.read_text().strip() != "LOCAL_ONLY"):
+            raise RuntimeError("unexpected write policy")
+        print(name, role, "fixture file", "created" if wrote else "blocked")
     print(name, role, "OK", "fixture tokens", result["tokens"])
 
 
@@ -152,13 +172,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("names", nargs="+", choices=tuple(harness.NAMES))
     parser.add_argument("--role", choices=("lead", "executor", "scout", "supervisor"), default="lead")
+    parser.add_argument("--probe-edits", action="store_true", help="Ask agy to write a disposable fixture file.")
     args = parser.parse_args()
+    if args.probe_edits and args.names != ["agy"]:
+        parser.error("--probe-edits requires agy only")
     failures = 0
     scratch = ROOT / ".scratch"
     scratch.mkdir(exist_ok=True)
     if scratch.resolve().parent != ROOT:
         raise RuntimeError("invalid scratch directory")
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        server.probe_edits = args.probe_edits
         threading.Thread(target=server.serve_forever, daemon=True).start()
         for name in args.names:
             exe = harness.executable(name)

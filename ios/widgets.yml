@@ -14,6 +14,7 @@ targets:
     platform: iOS
     sources: [Widget, Shared]
     settings:
+      TARGETED_DEVICE_FAMILY: "1"
       PRODUCT_BUNDLE_IDENTIFIER: com.pengkele.agentdeck.native.Dashboard
       INFOPLIST_FILE: Config/Widget.plist
       APPLICATION_EXTENSION_API_ONLY: YES

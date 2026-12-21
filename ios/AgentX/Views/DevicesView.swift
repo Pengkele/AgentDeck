@@ -19,6 +19,7 @@ struct DevicesView: View {
                     Label("连接电脑", systemImage: "qrcode.viewfinder")
                 }
             }
+            .listRowBackground(AXPalette.panel)
             if let selected = store.snapshot {
                 Section {
                     ForEach(selected.harnesses) { tool in
@@ -30,6 +31,7 @@ struct DevicesView: View {
                 } header: {
                     Text("\(selected.name) · 本机工具").textCase(nil)
                 }
+                .listRowBackground(AXPalette.panel)
             }
             Section {
                 NotificationPreference()
@@ -37,6 +39,7 @@ struct DevicesView: View {
                     LabeledContent("iPhone 版本", value: version)
                 }
             }
+            .listRowBackground(AXPalette.panel)
         }
         .navigationTitle("设备")
         .axPage()

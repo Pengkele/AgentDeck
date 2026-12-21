@@ -146,7 +146,7 @@ struct DecisionView: View {
         .disabled(!store.canWrite || busy)
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
-        .background(.regularMaterial)
+        .background(AXPalette.surface.opacity(0.97))
     }
 
     private func submit(_ captured: WorkItem, action: String) {

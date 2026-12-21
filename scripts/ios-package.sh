@@ -35,11 +35,17 @@ for variant in Sideloadly Widgets; do
   [[ "$(plist "$app" CFBundleIdentifier)" == com.pengkele.agentdeck.native ]]
   [[ "$(plist "$app" CFBundleVersion)" == "$number" ]]
   [[ "$(plist "$app" DTPlatformName)" == iphoneos ]]
+  [[ "$(plist "$app" UIDeviceFamily:0)" == 1 ]]
+  if plist "$app" UIDeviceFamily:1 >/dev/null 2>&1; then
+    echo "Unexpected device family. AgentX targets iPhone only."
+    exit 1
+  fi
   [[ -x "$app/AgentX" && -f "$app/Assets.car" ]]
   xcrun lipo "$app/AgentX" -verify_arch arm64
 
   extension="$app/PlugIns/AgentXWidget.appex"
   if [[ "$variant" == Widgets ]]; then
+    [[ "$(plist "$extension" UIDeviceFamily:0)" == 1 ]]
     [[ "$(plist "$extension" CFBundleIdentifier)" == com.pengkele.agentdeck.native.Dashboard ]]
     [[ "$(plist "$extension" CFBundleVersion)" == "$number" ]]
     [[ "$(plist "$extension" CFBundleShortVersionString)" == "$version" ]]

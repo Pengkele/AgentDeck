@@ -12,6 +12,8 @@ AgentX 使用登录 Windows 的用户已经安装的命令行工具。账号和 
 
 模型和强度留空时沿用电脑默认值。Claude Code 没有统一的第三方 API 模型目录，可填写服务方提供的模型 ID。自定义模型的思考强度需要服务方支持。账号标签和能力检测无法证明剩余额度、联网状态或订阅是否允许一次具体调用。
 
+新团队默认让各角色使用同一种工具的独立会话。分工页可以逐人更换工具。给项目增加另一个模型提供方之前，请确认项目内容可以由该提供方处理。
+
 agy 支持 `--effort` 时，`example-low` 和 `example-high` 会显示为同一个模型 `example`，另选 low 或 high。旧配置中的后缀在未另选强度时保留。缺少该选项的版本直接显示各个变体。固定强度模型不提供强度选择。
 
 ## 权限和验证
@@ -39,6 +41,13 @@ python scripts/check_harnesses.py codex claude agy
 python scripts/check_harnesses.py --role executor codex claude agy
 ```
 
-在 Windows 上已用 Codex 0.179.0、Claude Code 2.1.353 和 agy 1.6.1 验证这两条路径。模拟服务固定返回 20 个 token 及一段 JSON，未使用真实账号推理、执行模型生成的命令或核验真实计费。升级工具后可重复检查。
+在 Windows 上已用 Codex 0.179.0、Claude Code 2.1.353 和 agy 1.6.1 验证这两条路径。模拟服务每次请求固定返回 20 个 token 的用量。测试未使用真实账号推理，也未核验真实计费。
+
+以下两条命令还会让 agy 的模拟服务请求写入一个临时测试文件，验证负责人被阻止、执行人可写入。文件随临时目录清理。
+
+```powershell
+python scripts/check_harnesses.py agy --probe-edits
+python scripts/check_harnesses.py agy --role executor --probe-edits
+```
 
 参数和权限细节见 [Codex 非交互模式](https://developers.openai.com/codex/noninteractive/)、[Claude Code 命令行参考](https://code.claude.com/docs/en/cli-reference)、[Antigravity 非交互模式](https://antigravity.google/docs/cli/headless/)、[Antigravity 权限](https://antigravity.google/docs/permissions/?tab=cli) 和 [推理强度](https://antigravity.google/docs/cli/commands/effort/)。
