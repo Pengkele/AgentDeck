@@ -16,7 +16,7 @@ struct DevicesView: View {
                     }
                 }
                 Button(action: pair) {
-                    let needsRecovery = store.devices.contains { store.relayReadiness($0.id).canRecover }
+                    let needsRecovery = store.devices.contains { store.relayEvidence($0.id).offerRecovery }
                     Label(needsRecovery ? "扫码连接或恢复外网" : "连接电脑", systemImage: "qrcode.viewfinder")
                 }
             }
@@ -51,6 +51,7 @@ struct DevicesView: View {
         let online = store.onlineIDs.contains(device.id)
         let snapshot = store.snapshots[device.id]
         let pending = snapshot?.tasks.filter(\.needsAction).count ?? 0
+        let relay = store.streaming(device.id) ? "备用" : "中继"
         return HStack(spacing: 12) {
             AXSymbol(name: "desktopcomputer")
             VStack(alignment: .leading, spacing: 6) {
@@ -71,7 +72,7 @@ struct DevicesView: View {
                         .font(.caption)
                         .foregroundStyle(AXPalette.muted)
                 }
-                if snapshot?.remote != nil || store.hasRelay(device.id) {
+                if snapshot?.remote != nil || store.hasRelay(device.id) || store.streamEnabled(device.id) {
                     let readiness = store.relayReadiness(device.id)
                     Label(readiness.title, systemImage: readiness.symbol)
                         .font(.caption.weight(.medium))
@@ -80,7 +81,7 @@ struct DevicesView: View {
                 }
             }
             Spacer(minLength: 0)
-            StatusPill(online ? (store.activeRoute(device.id) == .relay ? "中继" : "直连") : "离线",
+            StatusPill(online ? (store.activeRoute(device.id) == .relay ? relay : "直连") : "离线",
                        color: online ? AXPalette.success : AXPalette.caution)
                 .layoutPriority(1)
         }
@@ -154,12 +155,29 @@ struct DeviceView: View {
 
     private var snapshot: Snapshot? { store.snapshots[device.id] }
     private var online: Bool { store.onlineIDs.contains(device.id) }
+    private var route: String {
+        guard online else { return "离线" }
+        guard store.activeRoute(device.id) == .relay else { return "本地直连" }
+        return store.streaming(device.id) ? "备用加密中继" : "专用加密中继"
+    }
+
+    private var connectionNotice: String? {
+        guard let message = store.errors[device.id] else { return nil }
+        let evidence = store.relayEvidence(device.id)
+        // A fresh diagnostic can supersede a cached request to scan. Keep
+        // unrelated errors, such as a service update, in the sync section.
+        if !evidence.offerRecovery,
+           message == DeviceConnection.missingRelay.localizedDescription ||
+           message == AgentError.relayAuthorization.localizedDescription { return nil }
+        if evidence.readiness == .failed || evidence.readiness == .disconnected,
+           evidence.check?.message == message { return nil }
+        return message
+    }
 
     var body: some View {
         Form {
             Section {
-                LabeledContent("当前连接", value: online
-                    ? (store.activeRoute(device.id) == .relay ? "加密中继" : "本地直连") : "离线")
+                LabeledContent("当前连接", value: route)
                 if let date = store.lastSync[device.id] {
                     LabeledContent("上次同步", value: date.formatted(date: .abbreviated, time: .shortened))
                 }
@@ -175,10 +193,10 @@ struct DeviceView: View {
                     .disabled(store.isRefreshing)
                 }
             } footer: {
-                if let message = store.errors[device.id] { Text(message) }
+                if let connectionNotice { Text(connectionNotice) }
             }
             .listRowBackground(AXPalette.panel)
-            if snapshot?.remote != nil || store.hasRelay(device.id) || !online {
+            if snapshot?.remote != nil || store.hasRelay(device.id) || store.streamEnabled(device.id) || !online {
                 RelaySettings(id: device.id) { recovering = true }
                     .listRowBackground(AXPalette.panel)
             } else if snapshot?.protocolVersion == 1 {

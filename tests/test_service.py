@@ -302,3 +302,31 @@ async def test_relay_pairing_change_during_network_check(phone, monkeypatch):
     monkeypatch.setattr(remote.relay, "check_access", revoke)
     await request("PUT", "remote", 400, json={"access": "x"*43})
     assert not save.called and not host.remote.state()["enabled"]
+
+
+async def test_encrypted_secondary_switch_is_pair_bound_and_has_no_user_url(phone, monkeypatch):
+    from agentx import remote
+    host, request, *_ = phone
+    storage = {}
+    monkeypatch.setattr(remote.vault, "read", storage.get)
+    monkeypatch.setattr(remote.vault, "write", storage.__setitem__)
+    monkeypatch.setattr(remote.vault, "delete", lambda key: storage.pop(key, None))
+
+    async def passive(worker):
+        await worker._stop.wait()
+
+    monkeypatch.setattr(remote.stream.Stream, "run", passive)
+    await request("PUT", "stream", 401, headers={"Authorization": "Bearer invalid"}, json={"enabled": True})
+    for bad in [{"enabled": "true"}, {"enabled": 1}, {"enabled": None}, {},
+                {"access": "automatic"}, {"enabled": True, "url": "https://invalid.example/"}]:
+        await request("PUT", "stream", 400, json=bad)
+    assert not storage and not host.remote.stream
+    assert await request("PUT", "stream", json={"enabled": True}) == {"enabled": True}
+    active = host.remote.stream
+    assert active and not host.remote.worker
+    assert (await request("GET", "state"))["remote"]["streamEnabled"]
+    await request("PUT", "stream", json={"enabled": False})
+    assert active._stop.is_set() and not storage and not host.remote.stream
+    await request("PUT", "stream", json={"enabled": True})
+    await request("DELETE", "pair")
+    assert not storage and not host.remote.stream

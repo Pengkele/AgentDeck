@@ -93,13 +93,14 @@ enum AgentXPreview {
             Usage(harness: "agy", label: "5 小时", usedPercent: 17, resetsAt: now + 8100,
                   tokens: nil, cost: nil, detail: "Gemini")
         ]
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.1"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.3"
         return [Snapshot(
             deviceId: "00000000-0000-4000-8000-000000000000",
             name: "Studio PC", version: legacy ? "2.0.0" : version, protocolVersion: 1,
             updatedAt: now, harnesses: tools, projects: projects, tasks: work, usage: usage,
             teamVersion: legacy ? nil : 2,
-            remote: legacy ? nil : RemoteState(enabled: true, status: "online", provisioned: true)
+            remote: legacy ? nil : RemoteState(enabled: true, status: "online", provisioned: true,
+                                               streamEnabled: false, streamStatus: "disabled")
         )]
     }
 

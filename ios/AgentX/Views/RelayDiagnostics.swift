@@ -1,56 +1,83 @@
 import SwiftUI
 import UIKit
 
-/// No LAN read is allowed to stand in for any of these checks.
+/// Tests use a single specified transport each. Neither a LAN read nor a
+/// successful fallback can make a broken channel appear to have passed.
 struct RelayDiagnostics: View {
     @EnvironmentObject private var store: AgentStore
     let id: String
-    @State private var steps: [Phase] = [.pending, .pending, .pending]
-    @State private var detail: String?
+    @State private var site: [Phase] = [.pending, .pending, .pending]
+    @State private var siteDetail: String?
+    @State private var stream: Phase = .pending
+    @State private var streamDetail: String?
     @State private var running = false
-    @State private var copied = false
+    @State private var copied: String?
     @State private var attempt = 0
 
     private enum Phase {
-        case pending, running, passed, failed, unavailable
+        case pending, running, passed, failed, unavailable, disabled, skipped
     }
 
     var body: some View {
         Form {
             Section {
-                row("iPhone 访问中继", phase: steps[0])
-                row("中继授权", phase: steps[1])
-                row("电脑加密应答", phase: steps[2])
+                row("iPhone 访问站点", phase: site[0])
+                row("专用中继授权", phase: site[1])
+                row("电脑加密应答", phase: site[2])
+            } header: {
+                Text("专用中继")
             } footer: {
-                if let detail { Text(detail) }
+                if let siteDetail { Text(siteDetail) }
             }
             .listRowBackground(AXPalette.panel)
 
             Section {
-                Text(RemoteRelay.siteHost)
-                    .font(.system(.footnote, design: .monospaced))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button {
-                    UIPasteboard.general.string = RemoteRelay.siteHost
-                    copied = true
-                } label: {
-                    Label(copied ? "已复制域名" : "复制域名", systemImage: copied ? "checkmark" : "doc.on.doc")
-                }
+                row("电脑加密应答", phase: stream)
             } header: {
-                Text("代理与 VPN")
+                Text("备用加密中继 · ppng.io").textCase(nil)
             } footer: {
-                Text("中继使用系统网络。若第一步失败，请确认 AgentX 已获准使用蜂窝数据，并检查代理能否通过 HTTPS 访问上方域名。")
+                VStack(alignment: .leading, spacing: 4) {
+                    if let streamDetail { Text(streamDetail) }
+                    Text(StreamControl.privacy)
+                }
+            }
+            .listRowBackground(AXPalette.panel)
+
+            Section {
+                domain(RemoteRelay.siteHost)
+                domain("ppng.io")
+            } header: {
+                Text("中继域名")
+            } footer: {
+                Text("使用 iPhone 当前网络检测，无法判断流量是否经过代理或 VPN。")
             }
             .listRowBackground(AXPalette.panel)
 
             Button("重新检测") { attempt += 1 }
-                .disabled(running)
+                .disabled(running || store.relayOptedOut(id))
                 .listRowBackground(AXPalette.panel)
         }
+        .axPage()
         .navigationTitle("网络诊断")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: attempt) { await diagnose() }
+    }
+
+    private func domain(_ host: String) -> some View {
+        Button {
+            UIPasteboard.general.string = host
+            copied = host
+        } label: {
+            HStack {
+                Text(verbatim: host)
+                    .font(.system(.footnote, design: .monospaced))
+                    .foregroundStyle(AXPalette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Image(systemName: copied == host ? "checkmark" : "doc.on.doc")
+            }
+        }
+        .accessibilityLabel(copied == host ? "已复制 \(host)" : "复制域名 \(host)")
     }
 
     private func row(_ text: String, phase: Phase) -> some View {
@@ -63,6 +90,8 @@ struct RelayDiagnostics: View {
             case .passed: Label("通过", systemImage: "checkmark.circle.fill").foregroundStyle(AXPalette.success)
             case .failed: Label("失败", systemImage: "exclamationmark.circle").foregroundStyle(AXPalette.caution)
             case .unavailable: Text("未配置").foregroundStyle(AXPalette.muted)
+            case .disabled: Text("未开启").foregroundStyle(AXPalette.muted)
+            case .skipped: Text("未检测").foregroundStyle(AXPalette.muted)
             }
         }
         .font(.subheadline)
@@ -73,32 +102,67 @@ struct RelayDiagnostics: View {
         guard !running else { return }
         running = true
         defer { running = false }
-        steps = [.running, .pending, .pending]
-        detail = nil
+        siteDetail = nil
+        streamDetail = nil
+        stream = store.streamEnabled(id) ? .pending : .disabled
+        guard !store.relayOptedOut(id) else {
+            site = [.disabled, .skipped, .skipped]
+            stream = .disabled
+            siteDetail = "远程连接已关闭。"
+            return
+        }
+        // Both encrypted probes use the same device lock. Run them in turn
+        // but do not require the dedicated site to pass before testing backup.
+        await diagnoseSite()
+        guard !Task.isCancelled else { return }
+        guard store.streamEnabled(id) else {
+            stream = .disabled
+            streamDetail = "可在设备详情开启备用加密中继。"
+            return
+        }
+        stream = .running
+        do {
+            try await store.testStream(id)
+            try Task.checkCancellation()
+            stream = .passed
+        } catch {
+            guard !Task.isCancelled else { return }
+            stream = .failed
+            streamDetail = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func diagnoseSite() async {
+        site = [.running, .pending, .pending]
         var step = 0
         do {
             try await RemoteRelay.checkNetwork()
             try Task.checkCancellation()
-            steps[0] = .passed
+            site[0] = .passed
             step = 1
-            steps[1] = .running
+            site[1] = .running
             guard try await store.checkSiteAccess(id) else {
-                steps[1] = .unavailable
-                detail = "中继地址可达。回到设备页扫码恢复外网，或在直连电脑时自动开通。"
+                site[1] = .unavailable
+                site[2] = .skipped
+                siteDetail = "站点可达，iPhone 暂无专用中继授权。"
                 return
             }
             try Task.checkCancellation()
-            steps[1] = .passed
+            site[1] = .passed
             step = 2
-            steps[2] = .running
-            try await store.testRelay(id)
+            site[2] = .running
+            try await store.testSiteRelay(id)
             try Task.checkCancellation()
-            steps[2] = .passed
-            detail = "已通过加密中继收到这台电脑的最新状态。"
+            site[2] = .passed
         } catch {
             guard !Task.isCancelled else { return }
-            steps[step] = .failed
-            detail = error.localizedDescription
+            // An encrypted probe records its own outcome. The two earlier
+            // stages can fail before that probe has a chance to run.
+            if step < 2 { store.recordSiteFailure(error, for: id) }
+            site[step] = .failed
+            for index in (step + 1)..<site.count { site[index] = .skipped }
+            siteDetail = error.localizedDescription
         }
     }
 }

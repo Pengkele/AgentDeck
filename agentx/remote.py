@@ -11,7 +11,7 @@ import time
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import network, relay, vault
+from . import network, relay, stream, vault
 from .identity import Identity
 
 # Provisioning is optional and belongs to the current Windows account only.
@@ -47,7 +47,11 @@ class Remote:
         self.owner = identity
         self.target = "AgentX/Relay/v1/" + identity.device_id
         self.opt_out_target = "AgentX/RelayOptOut/v1/" + identity.device_id
+        # An opt-in for exactly this pairing, independent of Sites access.
+        # Never infer permission from a successful or failed site request.
+        self.stream_target = "AgentX/Stream/v1/" + identity.device_id
         self.worker: relay.Relay | None = None
+        self.stream: stream.Stream | None = None
         self._access = ""
         self._version = None
         self._disabled = False
@@ -63,6 +67,8 @@ class Remote:
             provisioned = False
         return dict(enabled=self.worker is not None, provisioned=provisioned,
                     autoDisabled=self._disabled, transportVersion=self._version,
+                    streamEnabled=self.stream is not None,
+                    streamStatus=self.stream.status if self.stream else "disabled",
                     lastError=getattr(self.worker, "last_error", "") or self._restore_error or None,
                     status=self.worker.status if self.worker else "disabled")
 
@@ -79,28 +85,71 @@ class Remote:
         self._disabled = False
         self._restore_error = ""
         self.worker = worker
+        self._supervise("worker", worker)
 
+    def _supervise(self, slot, worker):
         async def supervise():
-            while self.worker is worker:
+            while getattr(self, slot) is worker:
                 try:
                     await worker.run()
                 except Exception as exc:
                     logging.warning("Relay interrupted (%s)", type(exc).__name__)
-                if self.worker is worker:
+                if getattr(self, slot) is worker:
                     await asyncio.sleep(5)
 
         task = asyncio.create_task(supervise())
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
+    def _start_stream(self):
+        if self.stream is None:
+            device = self.owner.device_id.lower()
+            digest = self.owner.relay_key(device.encode("ascii"), b"stream/v1")
+            self.stream = stream.Stream(self.directory, device, digest, network.PORT, self.owner.fingerprint)
+            self._supervise("stream", self.stream)
+
+    def _stop_stream(self):
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream = None
+
+    async def configure_stream(self, auth: str, enabled: bool):
+        """Only a paired, pinned, direct connection may grant or remove consent."""
+        async with self.lock:
+            if self.closing or not self.owner.authorized(auth):
+                raise ValueError("配对已更改，请重新连接")
+            if type(enabled) is not bool:
+                raise ValueError("请检查备用中继设置")
+            if enabled:
+                binding = self.owner.pairing_id.encode()
+                if self._disabled or vault.read(self.opt_out_target) == binding:
+                    raise ValueError("电脑已关闭远程连接，请先重新开启外网。")
+                vault.write(self.stream_target, binding)
+                self._start_stream()
+            else:
+                vault.delete(self.stream_target)
+                self._stop_stream()
+            return {"enabled": enabled}
+
     def restore(self):
-        if not self.owner.paired or self.closing or self.worker or self.lock.locked():
+        if not self.owner.paired or self.closing or self.lock.locked():
             return
         try:
             binding = self.owner.pairing_id.encode()
             self._disabled = vault.read(self.opt_out_target) == binding
             self._restore_error = ""
             if self._disabled:
+                self._detach()
+                self._stop_stream()
+                return
+            try:
+                if vault.read(self.stream_target) == binding:
+                    self._start_stream()
+                else:
+                    self._stop_stream()
+            except (ValueError, OSError):
+                logging.warning("Cannot restore optional secondary relay")
+            if self.worker:
                 return
             saved = vault.read(self.target)
             if saved and saved[:64] == binding:
@@ -131,13 +180,14 @@ class Remote:
         # Called after an actual token rotation. A leftover record cannot be
         # reused by another owner even if Credential Manager is unavailable.
         self._detach()
+        self._stop_stream()
         self._disabled = False
         self._restore_error = ""
-        try:
-            vault.delete(self.target)
-            vault.delete(self.opt_out_target)
-        except OSError:
-            logging.warning("Cannot remove previous relay credential")
+        for key in (self.target, self.opt_out_target, self.stream_target):
+            try:
+                vault.delete(key)
+            except OSError:
+                logging.warning("Cannot remove previous relay credential")
 
     async def configure(self, auth: str, access: str):
         async with self.lock:
@@ -147,6 +197,8 @@ class Remote:
                 vault.write(self.opt_out_target, self.owner.pairing_id.encode())
                 self._disabled = True
                 self._detach()
+                self._stop_stream()
+                vault.delete(self.stream_target)
                 vault.delete(self.target)
                 return {"enabled": False}
             automatic = access == "automatic"
@@ -173,6 +225,7 @@ class Remote:
     async def shutdown(self, _app):
         self.closing = True
         self._detach()
+        self._stop_stream()
         if self.tasks:
             # Let an in-flight revoke or upgrade send its encrypted receipt.
             done, pending = await asyncio.wait(self.tasks.copy(), timeout=8)

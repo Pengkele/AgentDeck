@@ -156,7 +156,11 @@ final class RemoteRelayTests: XCTestCase {
                 try await RemoteRelay.probe(access: access) { try await peer.post($0) }
                 XCTFail("The site rejected this credential")
             } catch let failure as AgentError {
-                XCTAssertTrue(failure.isRelayAuthorizationError)
+                XCTAssertEqual(failure.isRelayAuthorizationError, status == 401)
+                if status == 403 {
+                    XCTAssertEqual(failure.localizedDescription, NetworkIssue.relayBlocked.rawValue)
+                    XCTAssertFalse(RelayCheck.failure(failure).needsAccess)
+                }
                 XCTAssertFalse(failure.localizedDescription.contains("untrusted"))
             }
         }
@@ -219,7 +223,7 @@ final class RemoteRelayTests: XCTestCase {
         XCTAssertThrowsError(try RemoteRelay(deviceID: "bad", token: token, access: access))
         for (method, path) in [
             ("POST", "/v1/pair"), ("GET", "/v1/remote"), ("POST", "/v1/remote"),
-            ("PUT", "/v1/projects/../config"), ("POST", "/v1/tasks//decision"),
+            ("PUT", "/v1/stream"), ("PUT", "/v1/projects/../config"), ("POST", "/v1/tasks//decision"),
             ("GET", "https://host/v1/state"), ("GET", "/v1/state?x"),
             ("POST", "/v1/tasks/nonsense/decision"), ("POST", "/v1/projects/123/tasks")
         ] {

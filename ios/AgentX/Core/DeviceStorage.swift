@@ -10,10 +10,18 @@ struct DeviceCredential: Codable, Hashable, Sendable {
     var mode: ConnectionMode? = nil
     var relayOptOut: Bool? = nil
     var relayVersion: Int? = nil
+    // nil is a legacy pairing. Only a verified direct read can import the
+    // Windows owner's explicit opt-in. A phone-side opt-out always wins.
+    var streamEnabled: Bool? = nil
+    var pendingStreamOff: Bool? = nil
 
     var hasRelay: Bool {
         guard let access = relayAccess, access != token else { return false }
         return DeviceConnection.validAccess(access)
+    }
+
+    var hasRemoteRoute: Bool {
+        relayOptOut != true && (hasRelay || streamEnabled == true)
     }
 
     enum Maintenance: Equatable { case provision, verify }

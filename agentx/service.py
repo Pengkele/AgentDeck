@@ -220,6 +220,19 @@ class Service:
             return error("无法访问 Windows 凭据管理器", 503)
         return web.json_response(result)
 
+    async def configure_stream(self, request):
+        args = await body(request)
+        if args.keys() != {"enabled"} or type(args["enabled"]) is not bool:
+            raise ValueError("请检查备用中继设置")
+        auth = request.headers.get("Authorization", "")
+        if not self.identity.authorized(auth):
+            return error("请重新扫码配对", 401)
+        try:
+            result = await self.remote.configure_stream(auth, args["enabled"])
+        except OSError:
+            return error("无法保存备用中继设置", 503)
+        return web.json_response(result)
+
     async def state(self, request):
         return web.json_response(self.snapshot(), dumps=lambda value: json.dumps(
             value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
@@ -310,6 +323,7 @@ class Service:
             web.get("/v1/state", self.state), web.post("/v1/refresh", self.refresh),
             web.get("/v1/tasks/{task}/team", self.team, allow_head=False),
             web.put("/v1/remote", self.configure_remote),
+            web.put("/v1/stream", self.configure_stream),
             web.put("/v1/projects/{project}/config", self.change),
             web.post("/v1/projects/{project}/tasks", self.change),
             web.post("/v1/tasks/{task}/decision", self.change),
@@ -341,7 +355,7 @@ async def run(data_dir: Path, show_pair, ready, stopping):
         request = data_dir / "pair.request"
         ips, next_probe, next_tick = [], 0, 0
         pending_pair = request.exists()
-        previous_link = None
+        previous_link = previous_stream = None
         while True:
             now = time.monotonic()
             if stopping():
@@ -357,6 +371,10 @@ async def run(data_dir: Path, show_pair, ready, stopping):
             if link != previous_link and link in ("disabled", "connecting", "online", "offline"):
                 windows._log(data_dir.parent, "relay " + link)
                 previous_link = link
+            secondary = service.remote.stream.status if service.remote.stream else "disabled"
+            if secondary != previous_stream and secondary in ("disabled", "waiting", "online", "offline"):
+                windows._log(data_dir.parent, "stream " + secondary)
+                previous_stream = secondary
             if now >= next_probe:
                 # Recover after pairing, a temporary vault outage or late
                 # provisioning. Explicit opt-outs survive a service restart.

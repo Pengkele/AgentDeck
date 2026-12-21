@@ -2,6 +2,11 @@ name: AgentX iOS
 
 on:
   workflow_dispatch:
+    inputs:
+      stream_fixture:
+        description: "Optional throwaway UUIDv4 from scripts/simulator_stream.py --live. Never enter a real pairing."
+        type: string
+        required: false
   push:
     branches: ["**"]
     tags: ["v*", "ios-v*"]
@@ -41,6 +46,8 @@ jobs:
           compression-level: 0
       - name: Run XCTest and capture the interface
         timeout-minutes: 15
+        env:
+          AGENTX_STREAM_FIXTURE: ${{ inputs.stream_fixture }}
         run: bash scripts/ios-test.sh
       - uses: actions/upload-artifact@v6
         if: always()

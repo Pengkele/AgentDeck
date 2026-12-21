@@ -128,16 +128,16 @@ class _Codec:
         return self._keys[label].decrypt(data[:12], data[12:], self._aad(label, ident))
 
 
-def _proxy():
+def _proxy(host=_SITE_HOST):
     # An environment containing only NO_PROXY masks Windows settings in
     # urllib.getproxies(). Still honour explicit bypass and registry exclusions.
-    if proxy_bypass(_SITE_HOST) or proxy_bypass(f"{_SITE_HOST}:443"):
+    if proxy_bypass(host) or proxy_bypass(f"{host}:443"):
         return None
     configured = getproxies()
     proxy = configured.get("https") or configured.get("all")
     if not proxy and hasattr(urllib.request, "getproxies_registry"):
         proxy = urllib.request.getproxies_registry().get("https")
-        if proxy and urllib.request.proxy_bypass_registry(_SITE_HOST):
+        if proxy and urllib.request.proxy_bypass_registry(host):
             return None
     if not proxy:
         return None
@@ -211,33 +211,31 @@ def _reserve(path: Path, ident: str, expires: int) -> bool:
         return db.execute("INSERT OR IGNORE INTO consumed VALUES (?,?)", (ident, expires)).rowcount == 1
 
 
-class Relay:
-    def __init__(self, directory: Path, device_id: str, digest: bytes, access: str, port: int,
-                 fingerprint: str, *, roaming=False):
-        self._roaming_access = access if roaming else None
-        if (not _TOKEN.fullmatch(access)
-                or secrets.compare_digest(seed(access, roaming_access=self._roaming_access), digest)
-                or type(port) is not int or not 1 <= port <= 65535
+class _Endpoint:
+    """One pairing, one loopback API and one replay ledger for every transport."""
+
+    def __init__(self, directory: Path, device_id: str, digest: bytes, port: int, fingerprint: str):
+        if (type(port) is not int or not 1 <= port <= 65535
                 or not re.fullmatch("[0-9a-f]{64}", fingerprint)):
             raise ValueError("无效的中继配置")
         self._codec = _Codec(device_id, digest)
-        self._proof = {"host": self._codec.host, "route": self._codec.route}
         self._db = directory / "relay.sqlite3"
-        self._access = access
         self._seed = digest
         self._url = f"https://127.0.0.1:{port}"
         self._pin = aiohttp.Fingerprint(bytes.fromhex(fingerprint))
         self._stop = asyncio.Event()
-        self._poll = None
         self.status = "connecting"
         self.last_error = ""
 
     def stop(self):
         self._stop.set()
-        if self._poll is not None:
-            self._poll.cancel()
+
+    def _derive(self, token: str) -> bytes:
+        raise NotImplementedError
 
     def _request(self, item):
+        if not isinstance(item, dict) or item.keys() != {"id", "box"}:
+            raise ValueError
         ident, box = item["id"], item["box"]
         if (not re.fullmatch(_UUID4, ident) or not isinstance(box, str)
                 or len(box) > _MAX_REQUEST):
@@ -247,7 +245,7 @@ class Relay:
         method, path = payload["method"], payload["path"]
         if (type(expires) is not int or expires < 0
                 or not _TOKEN.fullmatch(token)
-                or not secrets.compare_digest(seed(token, roaming_access=self._roaming_access), self._seed)
+                or not secrets.compare_digest(self._derive(token), self._seed)
                 or method not in _ALLOWED or not _ALLOWED[method].fullmatch(path)):
             raise ValueError
         return ident, expires, token, method, path, base64.b64decode(payload["body"], validate=True)
@@ -274,7 +272,9 @@ class Relay:
             result = await _read(response, _MAX_REPLY * 9 // 16 - 128)
             return response.status, result
 
-    async def _handle(self, client, item):
+    async def _process(self, item) -> tuple[str, str, int] | None:
+        if self._stop.is_set():
+            return
         received = int(time.time())
         try:
             ident, expires, token, method, path, body = self._request(item)
@@ -308,6 +308,33 @@ class Relay:
             self.stop()
         result = json.dumps({"status": status, "body": _encode(data)}, separators=(",", ":"))
         answer = self._codec.seal("response", ident, result.encode())
+        return ident, answer, status
+
+
+class Relay(_Endpoint):
+    def __init__(self, directory: Path, device_id: str, digest: bytes, access: str, port: int,
+                 fingerprint: str, *, roaming=False):
+        self._roaming_access = access if roaming else None
+        if not _TOKEN.fullmatch(access) or secrets.compare_digest(self._derive(access), digest):
+            raise ValueError("无效的中继配置")
+        super().__init__(directory, device_id, digest, port, fingerprint)
+        self._proof = {"host": self._codec.host, "route": self._codec.route}
+        self._access = access
+        self._poll = None
+
+    def _derive(self, token: str) -> bytes:
+        return seed(token, roaming_access=self._roaming_access)
+
+    def stop(self):
+        super().stop()
+        if self._poll is not None:
+            self._poll.cancel()
+
+    async def _handle(self, client, item):
+        result = await self._process(item)
+        if result is None:
+            return
+        ident, answer, _ = result
         await _post(client, self._access, "reply", {**self._proof, "id": ident, "box": answer})
 
     async def run(self):

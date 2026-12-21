@@ -31,11 +31,17 @@ enum DeviceNetwork: Equatable, Sendable {
 enum DeviceConnection: Sendable {
     case local(AgentAPI)
     case relay
+    case stream
+
+    var isStream: Bool {
+        if case .stream = self { return true }
+        return false
+    }
 
     var mode: ConnectionMode {
         switch self {
         case .local: return .local
-        case .relay: return .relay
+        case .relay, .stream: return .relay
         }
     }
 
@@ -52,7 +58,7 @@ enum DeviceConnection: Sendable {
         }
     }
 
-    static let missingRelay = AgentError.message("这台电脑尚未开通外网。请扫描电脑的外网码，或直连电脑后开通。")
+    static let missingRelay = AgentError.message("iPhone 尚未启用该中继。可在设备详情开启备用中继，或扫描电脑的外网码。")
 
     private static func hasOverlayAddress(_ entry: DeviceCredential) -> Bool {
         entry.device.urls.contains { url in
@@ -83,11 +89,80 @@ enum DeviceConnection: Sendable {
             let relay = try RemoteRelay(deviceID: entry.device.id, token: entry.token,
                                         access: access, version: entry.relayVersion ?? 1)
             return try await relay.request(path, method: method, body: body)
+        case .stream:
+            guard entry.streamEnabled == true, entry.relayOptOut != true,
+                  RemoteRelay.permits(path, method: method) else { throw Self.missingRelay }
+            let stream = try StreamRelay(deviceID: entry.device.id, token: entry.token)
+            return try await stream.request(path, method: method, body: body)
         }
     }
 
+    enum Path: Sendable { case site, stream }
+    typealias ExternalRead = @Sendable (Path) async throws -> Reading
+
+    // Only authenticated snapshot GETs participate in the race. Keep the
+    // winning transport as part of Reading so a later mutation uses it once.
+    static func external(
+        _ entry: DeviceCredential, only: Path? = nil, preferStream: Bool = true,
+        reader: ExternalRead? = nil
+    ) async throws -> Reading {
+        guard entry.hasRemoteRoute else { throw missingRelay }
+        let order: [Path] = preferStream ? [.stream, .site] : [.site, .stream]
+        let routes = order.filter { path in
+            (only == nil || path == only) && (path == .stream ? entry.streamEnabled == true : entry.hasRelay)
+        }
+        guard let first = routes.first else { throw missingRelay }
+        let load: ExternalRead = { path in
+            try Task.checkCancellation()
+            let result: Reading
+            if let reader {
+                result = try await reader(path)
+            } else {
+                let route: DeviceConnection = path == .stream ? .stream : .relay
+                let bytes = try await route.request("/v1/state", for: entry)
+                let value = try AgentStore.decodeSnapshot(bytes, expectedID: entry.device.id)
+                result = Reading(connection: route, snapshot: value)
+            }
+            try Task.checkCancellation()
+            guard result.connection.mode == .relay, result.connection.isStream == (path == .stream),
+                  result.snapshot.deviceId == entry.device.id else { throw AgentError.identity }
+            guard result.snapshot.protocolVersion == 1 else { throw AgentError.incompatible }
+            return result
+        }
+        guard routes.count > 1 else { return try await load(first) }
+        let winner = await withTaskGroup(of: Result<Reading, AgentError>.self,
+                                         returning: Result<Reading, AgentError>.self) { group in
+            for path in routes {
+                group.addTask {
+                    do {
+                        if path != first { try await Task.sleep(for: .milliseconds(1800)) }
+                        return .success(try await load(path))
+                    } catch let issue as AgentError { return .failure(issue) }
+                    catch { return .failure(.offline) }
+                }
+            }
+            var reason: AgentError = .offline
+            for await reply in group {
+                switch reply {
+                case .success, .failure(.rejected(401, _)):
+                    group.cancelAll()
+                    return reply
+                case .failure(let error):
+                    // Surface the independent route failure rather than
+                    // encouraging re-pairing when Sites is inaccessible.
+                    if case .network(.streamTimeout) = reason { continue }
+                    if case .network(.streamUnavailable) = reason { continue }
+                    reason = error
+                }
+            }
+            return .failure(reason)
+        }
+        try Task.checkCancellation()
+        return try winner.get()
+    }
+
     private static func read(
-        _ entry: DeviceCredential, route: ConnectionMode, connected: Bool
+        _ entry: DeviceCredential, route: ConnectionMode, connected: Bool, preferStream: Bool = true
     ) async throws -> Reading {
         let channel: DeviceConnection
         let data: Data
@@ -97,8 +172,7 @@ enum DeviceConnection: Sendable {
             channel = .local(api)
             data = bytes
         case .relay:
-            channel = .relay
-            data = try await channel.request("/v1/state", for: entry)
+            return try await external(entry, preferStream: preferStream)
         case .automatic:
             throw AgentError.offline
         }
@@ -110,33 +184,34 @@ enum DeviceConnection: Sendable {
     typealias Reader = @Sendable (DeviceCredential, ConnectionMode, Bool) async throws -> Reading
 
     // Explicit test, independent of the current preference and LAN reachability.
-    static func verifiedRelay(_ entry: DeviceCredential, reader: Reader? = nil) async throws -> Reading {
-        guard entry.hasRelay else { throw missingRelay }
+    static func verifiedRelay(_ entry: DeviceCredential, only: Path? = nil, reader: Reader? = nil) async throws -> Reading {
+        guard entry.hasRemoteRoute else { throw missingRelay }
         var probe = entry
         probe.mode = .relay
         let result: Reading
         if let reader { result = try await reader(probe, .relay, false) }
-        else { result = try await read(probe, route: .relay, connected: false) }
+        else { result = try await external(probe, only: only) }
         guard result.connection.mode == .relay, result.snapshot.deviceId == entry.device.id else {
             throw AgentError.identity
         }
+        if let only, result.connection.isStream != (only == .stream) { throw AgentError.identity }
         guard result.snapshot.protocolVersion == 1 else { throw AgentError.incompatible }
         return result
     }
 
     static func sync(
         _ entry: DeviceCredential, active: ConnectionMode?,
-        network: DeviceNetwork = .unknown, reader: Reader? = nil
+        network: DeviceNetwork = .unknown, preferStream: Bool = true, reader: Reader? = nil
     ) async throws -> Reading {
         if let issue = network.failure { throw issue }
         let mode = entry.mode ?? .automatic
         let load: @Sendable (ConnectionMode) async throws -> Reading = { route in
             if let reader { return try await reader(entry, route, active == route) }
-            return try await read(entry, route: route, connected: active == route)
+            return try await read(entry, route: route, connected: active == route, preferStream: preferStream)
         }
         if mode == .relay { return try await load(.relay) }
         if mode == .local { return try await load(.local) }
-        guard entry.hasRelay, entry.relayOptOut != true else {
+        guard entry.hasRemoteRoute else {
             if network == .cellular && !hasOverlayAddress(entry) {
                 throw missingRelay
             }

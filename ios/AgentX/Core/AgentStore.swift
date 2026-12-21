@@ -13,6 +13,8 @@ final class AgentStore: ObservableObject {
     @Published private(set) var errors: [String: String] = [:]
     @Published private(set) var onlineIDs: Set<String> = []
     @Published private(set) var relayChecks: [String: RelayCheck] = [:]
+    @Published private(set) var siteChecks: [String: RelayCheck] = [:]
+    @Published private(set) var streamChecks: [String: RelayCheck] = [:]
     @Published private(set) var checkingRelay: Set<String> = []
     @Published var notificationRoute: NotificationRoute?
     @Published private(set) var widgetPins = UserDefaults.standard.dictionary(
@@ -69,6 +71,23 @@ final class AgentStore: ObservableObject {
         return credentials[id]?.hasRelay == true
     }
 
+    func streamEnabled(_ id: String) -> Bool {
+        if demo { return snapshots[id]?.remote?.streamEnabled == true }
+        return credentials[id]?.streamEnabled == true && !relayOptedOut(id)
+    }
+
+    func streaming(_ id: String) -> Bool {
+        onlineIDs.contains(id) && connections[id]?.isStream == true
+    }
+
+    func recordSiteFailure(_ error: Error, for id: String) {
+        guard !Task.isCancelled, credentials[id] != nil, let issue = error as? AgentError else { return }
+        switch issue {
+        case .network, .relayAuthorization: recordCheck(.failure(issue), for: id, force: true)
+        default: break
+        }
+    }
+
     // A site-level authorization test does not prove that the PC replied.
     // Never reuse it as a successful end-to-end check.
     func checkSiteAccess(_ id: String) async throws -> Bool {
@@ -106,6 +125,7 @@ final class AgentStore: ObservableObject {
                 credentials[id] = credential
                 devices.append(credential.device)
                 relayChecks[id] = DeviceStorage.relayCheck(id)
+                siteChecks[id] = relayChecks[id]
                 if let cache {
                     snapshots[id] = cache.snapshot
                     lastSync[id] = cache.received
@@ -313,7 +333,7 @@ final class AgentStore: ObservableObject {
         candidate.relayOptOut = false
         try beginCheck(id)
         defer { checkingRelay.remove(id) }
-        let result = try await probe(candidate, importing: true)
+        let result = try await probe(candidate, importing: true, only: .site)
         guard credentials[id]?.token == old.token, credentials[id]?.mode == old.mode,
               credentials[id]?.relayAccess == old.relayAccess, !writes.contains(id) else { throw AgentError.stale }
         try DeviceStorage.save(candidate)
@@ -332,49 +352,167 @@ final class AgentStore: ObservableObject {
 
     private func clearCheck(_ id: String) {
         relayChecks[id] = nil
+        siteChecks[id] = nil
+        streamChecks[id] = nil
         repairAfter[id] = nil
         DeviceStorage.saveCheck(nil, for: id)
+    }
+
+    // The combined test failed on every eligible transport. Don't let a
+    // stale positive or a credential error on one path stand for the other.
+    private func externalFailure(_ error: Error, for id: String) {
+        guard streamEnabled(id) else {
+            recordCheck(.failure(error), for: id, force: true)
+            return
+        }
+        if siteChecks[id]?.success == true {
+            siteChecks[id] = nil
+            relayChecks[id] = nil
+            DeviceStorage.saveCheck(nil, for: id)
+        }
+        if let issue = error as? AgentError, issue.isRelayAuthorizationError, hasRelay(id) {
+            recordCheck(.failure(issue), for: id, force: true)
+            streamChecks[id] = .failure(AgentError.network(.streamUnavailable))
+            return
+        }
+        streamChecks[id] = .failure(error)
     }
 
     private func recordCheck(_ check: RelayCheck, for id: String, force: Bool = false) {
         if !force, let old = relayChecks[id], old.message == check.message,
            old.success == check.success, check.checkedAt.timeIntervalSince(old.checkedAt) < 60 { return }
         relayChecks[id] = check
+        siteChecks[id] = check
         DeviceStorage.saveCheck(check, for: id)
     }
 
-    private func verified(_ id: String, force: Bool = false) {
+    private func verified(_ id: String, stream: Bool = false, force: Bool = false) {
+        if stream {
+            streamChecks[id] = RelayCheck(checkedAt: Date(), success: true, message: "已通过备用加密中继收到电脑回复。")
+            return
+        }
         recordCheck(RelayCheck(checkedAt: Date(), success: true, message: "iPhone 已经由中继同步。"),
                     for: id, force: force)
     }
 
-    private func probe(_ entry: DeviceCredential, importing: Bool = false) async throws -> DeviceConnection.Reading {
+    private func probe(
+        _ entry: DeviceCredential, importing: Bool = false, only: DeviceConnection.Path? = nil
+    ) async throws -> DeviceConnection.Reading {
         let id = entry.device.id
         let revision = pathRevision
         do {
-            let result = try await DeviceConnection.verifiedRelay(entry)
+            let result = try await DeviceConnection.verifiedRelay(entry, only: only)
             try Task.checkCancellation()
             guard credentials[id]?.token == entry.token else { throw AgentError.stale }
             guard revision == pathRevision else { throw AgentError.network(.interrupted) }
-            if !importing { verified(id, force: true) }
+            if !importing { verified(id, stream: result.connection.isStream, force: true) }
             return result
         } catch {
             if !importing, revision == pathRevision, credentials[id]?.token == entry.token,
                !Task.isCancelled {
-                recordCheck(.failure(error), for: id, force: true)
+                if only == nil {
+                    externalFailure(error, for: id)
+                } else if only == .stream {
+                    streamChecks[id] = .failure(error)
+                } else {
+                    recordCheck(.failure(error), for: id, force: true)
+                }
             }
             throw error
         }
     }
 
     func testRelay(_ id: String) async throws {
+        try await testRemote(id, only: nil)
+    }
+
+    func testSiteRelay(_ id: String) async throws {
+        try await testRemote(id, only: .site)
+    }
+
+    func testStream(_ id: String) async throws {
+        try await testRemote(id, only: .stream)
+    }
+
+    /// An authenticated direct PUT can start a listener for this pairing.
+    /// Away from the LAN we can only test an already provisioned listener.
+    func setStream(_ enabled: Bool, for id: String) async throws {
+        struct Receipt: Decodable { let enabled: Bool }
+        guard var current = credentials[id], !demo else { throw AgentError.noDevice }
+        if enabled && current.relayOptOut == true {
+            throw AgentError.message("已关闭远程连接，请先重新开启外网。")
+        }
+        try beginCheck(id)
+        defer { checkingRelay.remove(id) }
+        let revision = pathRevision
+        try lock(id)
+        defer { unlock(id) }
+        let local: AgentAPI?
+        if case .local(let api) = connections[id], onlineIDs.contains(id) {
+            local = api
+        } else {
+            local = nil
+        }
+        if !enabled {
+            // Withdraw consent on this phone first, even if the PC is offline.
+            current.streamEnabled = false
+            current.pendingStreamOff = true
+            if current.mode == .relay && !current.hasRelay { current.mode = .automatic }
+            try DeviceStorage.save(current)
+            credentials[id] = current
+            streamChecks[id] = nil
+            if connections[id]?.isStream == true {
+                onlineIDs.remove(id)
+                connections[id] = nil
+                recheckAfterWrite.insert(id)
+            }
+        }
+        if let api = local {
+            guard api.fingerprint == current.device.fingerprint else { throw AgentError.identity }
+            guard snapshots[id]?.remote?.streamEnabled != nil else {
+                if !enabled { return }
+                throw AgentError.message("请先把 Windows 服务升级到 2.1.3 或更高版本。")
+            }
+            let response = try await api.request("/v1/stream", method: "PUT", token: current.token,
+                                                 body: JSONEncoder().encode(["enabled": enabled]))
+            guard try JSONDecoder().decode(Receipt.self, from: response).enabled == enabled else {
+                throw AgentError.invalidResponse
+            }
+            guard credentials[id]?.token == current.token else { throw AgentError.stale }
+            snapshots[id]?.remote?.streamEnabled = enabled
+            snapshots[id]?.remote?.streamStatus = enabled ? "waiting" : "disabled"
+        } else if !enabled {
+            return
+        }
+        current.streamEnabled = enabled
+        current.pendingStreamOff = nil
+        if enabled && current.mode == .local { current.mode = .automatic }
+        // Off-LAN don't commit a new choice until a matching computer replies.
+        if local != nil {
+            try DeviceStorage.save(current)
+            credentials[id] = current
+        }
+        guard enabled else { return }
+        guard revision == pathRevision else { throw AgentError.network(.interrupted) }
+        let result = try await probe(current, only: .stream)
+        guard credentials[id]?.token == current.token, pathRevision == revision else { throw AgentError.stale }
+        if local == nil {
+            try DeviceStorage.save(current)
+            credentials[id] = current
+            try accept(result, for: current)
+        } else {
+            snapshots[id]?.remote = result.snapshot.remote
+        }
+    }
+
+    private func testRemote(_ id: String, only: DeviceConnection.Path?) async throws {
         guard let current = credentials[id] else { throw AgentError.noDevice }
         try beginCheck(id)
         defer { checkingRelay.remove(id) }
-        let result = try await probe(current)
+        let result = try await probe(current, only: only)
         if activeRoute(id) == .local {
             snapshots[id]?.remote = result.snapshot.remote
-        } else if !onlineIDs.contains(id), current.mode != .local, credentials[id] == current,
+        } else if current.mode != .local, credentials[id] == current,
            !writes.contains(id) {
             stopRead(id)
             try accept(result, for: current)
@@ -386,7 +524,7 @@ final class AgentStore: ObservableObject {
     func setConnectionMode(_ mode: ConnectionMode, for id: String) async throws {
         guard var current = credentials[id] else { throw AgentError.noDevice }
         guard !writes.contains(id) else { throw AgentError.message("上次操作仍在进行中。") }
-        guard mode != .relay || hasRelay(id) else {
+        guard mode != .relay || current.hasRemoteRoute else {
             throw DeviceConnection.missingRelay
         }
         // Do not persist relay-only until this specific phone has fetched
@@ -441,7 +579,7 @@ final class AgentStore: ObservableObject {
         }
         // This read cannot silently succeed over the LAN. A failed check
         // reports separately and never removes a good direct connection.
-        let result = try await probe(current)
+        let result = try await probe(current, only: .site)
         guard credentials[id]?.relayAccess == current.relayAccess, !writes.contains(id) else { return }
         if activeRoute(id) == .local {
             snapshots[id]?.remote = result.snapshot.remote
@@ -495,6 +633,8 @@ final class AgentStore: ObservableObject {
             current.relayAccess = value
         } else {
             current.relayAccess = nil
+            current.streamEnabled = false
+            current.pendingStreamOff = nil
             if current.mode == .relay { current.mode = .automatic }
         }
         current.relayVersion = nil
@@ -671,9 +811,13 @@ final class AgentStore: ObservableObject {
         guard foreground != nil, activeRoute(id) == .local,
               maintenance[id] == nil, !checkingRelay.contains(id), !writes.contains(id),
               (repairAfter[id] ?? .distantPast) <= now,
-              let current = credentials[id], let value = snapshots[id], value.protocolVersion == 1,
-              let action = current.maintenance(remote: value.remote, check: relayChecks[id], now: now)
+              let current = credentials[id], let value = snapshots[id], value.protocolVersion == 1
         else { return }
+        let action = current.maintenance(remote: value.remote, check: siteChecks[id], now: now)
+        let disableStream = current.pendingStreamOff == true && value.remote?.streamEnabled == true
+        let verifyStream = current.streamEnabled == true && current.mode != .local &&
+            value.remote?.streamEnabled == true && streamChecks[id] == nil
+        guard disableStream || verifyStream || action != nil else { return }
         let revision = pathRevision
         maintenance[id] = Task { [weak self] in
             guard let self else { return }
@@ -681,8 +825,17 @@ final class AgentStore: ObservableObject {
             guard !Task.isCancelled, self.pathRevision == revision,
                   self.activeRoute(id) == .local, self.credentials[id] == current,
                   !self.writes.contains(id), !self.checkingRelay.contains(id) else { return }
+            if disableStream {
+                self.repairAfter[id] = Date().addingTimeInterval(120)
+                try? await self.setStream(false, for: id)
+                return
+            }
+            if verifyStream {
+                try? await self.testStream(id)
+                return
+            }
             if action == .verify {
-                do { try await self.testRelay(id); return }
+                do { try await self.testSiteRelay(id); return }
                 catch AgentError.relayAuthorization {
                     guard value.remote?.provisioned == true else { return }
                 } catch { return }
@@ -741,7 +894,11 @@ final class AgentStore: ObservableObject {
         let lastRoute = retryLocal ? nil : route
         inFlight[id]?.cancel()
         let networkPath = path
-        let read = Task { try await DeviceConnection.sync(current, active: lastRoute, network: networkPath) }
+        let preferStream = lastRoute == .relay ? connections[id]?.isStream == true : true
+        let read = Task {
+            try await DeviceConnection.sync(current, active: lastRoute, network: networkPath,
+                                            preferStream: preferStream)
+        }
         inFlight[id] = read
         defer {
             if reads[id] == nonce {
@@ -756,7 +913,7 @@ final class AgentStore: ObservableObject {
                 read.cancel()
             }
             try Task.checkCancellation()
-            guard reads[id] == nonce, credentials[id]?.token == current.token else { return }
+            guard reads[id] == nonce, credentials[id] == current else { return }
             try accept(result, for: current)
             if result.connection.mode == .relay && lastRoute != .relay {
                 nextLocalProbe[id] = Date().addingTimeInterval(120)
@@ -767,11 +924,11 @@ final class AgentStore: ObservableObject {
             onlineIDs.remove(id)
             if !Task.isCancelled {
                 errors[id] = error.localizedDescription
-                if current.hasRelay && current.mode != .local && current.relayOptOut != true,
+                if current.hasRemoteRoute && current.mode != .local,
                    let issue = error as? AgentError {
                     switch issue {
                     case .rejected, .network(.localRoute): break
-                    default: recordCheck(.failure(issue), for: id)
+                    default: externalFailure(issue, for: id)
                     }
                 }
             }
@@ -790,18 +947,29 @@ final class AgentStore: ObservableObject {
         switch result.connection {
         case .local(let api):
             updated.device.urls = Self.routes(via: api, advertised: value.urls, saved: current.device.urls)
-            if let issue = result.relayIssue { recordCheck(.failure(issue), for: id) }
-            if value.remote?.autoDisabled == true && value.remote?.enabled == false && current.hasRelay {
+            if let issue = result.relayIssue { externalFailure(issue, for: id) }
+            if value.remote?.autoDisabled == true && value.remote?.enabled == false {
                 updated.relayAccess = nil
                 updated.relayVersion = nil
                 updated.relayOptOut = true
+                updated.streamEnabled = false
+                updated.pendingStreamOff = nil
                 clearCheck(id)
+            } else if let allowed = value.remote?.streamEnabled {
+                if allowed && current.streamEnabled == nil && current.relayOptOut != true {
+                    // Only a trusted, pinned LAN state may import PC consent.
+                    updated.streamEnabled = true
+                } else if !allowed {
+                    updated.pendingStreamOff = nil
+                    if updated.streamEnabled == true { updated.streamEnabled = nil }
+                    streamChecks[id] = nil
+                }
             }
-        case .relay:
+        case .relay, .stream:
             if let preferred = try? AgentAPI.preferred(current) {
                 updated.device.urls = Self.routes(via: preferred, advertised: value.urls, saved: current.device.urls)
             }
-            if value.protocolVersion == 1 { verified(id) }
+            if value.protocolVersion == 1 { verified(id, stream: result.connection.isStream) }
             if activeRoute(id) != .relay {
                 nextLocalProbe[id] = now.addingTimeInterval(120)
             }

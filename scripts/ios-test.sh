@@ -46,11 +46,16 @@ done
 # Scope the loopback exception to the simulator's debug build.
 python3 - "$build/TestApp.plist" "$fixture" <<'PY'
 from pathlib import Path
-import json, plistlib, sys
+import json, os, plistlib, sys, uuid
 plist = plistlib.loads(Path("ios/Config/App.plist").read_bytes())
 exceptions = plist["NSAppTransportSecurity"]["NSExceptionDomains"]
 exceptions["127.0.0.1"] = {"NSExceptionAllowsInsecureHTTPLoads": True}
 plist["AgentXTLSFixture"] = json.loads(Path(sys.argv[2]).read_text())
+if fixture_id := os.getenv("AGENTX_STREAM_FIXTURE"):
+    demo = uuid.UUID(fixture_id)
+    if demo.version != 4 or str(demo) != fixture_id:
+        raise SystemExit("Only a synthetic fixture UUIDv4 is permitted")
+    plist["AgentXStreamFixture"] = str(demo)
 Path(sys.argv[1]).write_bytes(plistlib.dumps(plist))
 PY
 (cd ios && xcodegen generate --spec project.yml)

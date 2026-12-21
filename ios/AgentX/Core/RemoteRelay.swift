@@ -22,6 +22,12 @@ struct RelayBoxes: Sendable {
         } else {
             seed = SymmetricKey(data: SHA256.hash(data: Data((Self.prefix + "seed/" + token).utf8)))
         }
+        self.init(deviceID: deviceID, streamSeed: seed)
+    }
+
+    /// Reuse only the directional message format. Each transport supplies
+    /// its own independently derived key, never a shared site credential.
+    init(deviceID: UUID, streamSeed seed: SymmetricKey) {
         let salt = Data(deviceID.uuidString.lowercased().utf8)
         func key(_ label: String) -> SymmetricKey {
             HKDF<SHA256>.deriveKey(
@@ -171,7 +177,11 @@ struct RemoteRelay: Sendable {
                 case 200 where data.isEmpty: throw AgentError.network(.relayContent)
                 case 200: return data
                 case 300...399: throw AgentError.network(.relayRedirect)
-                case 401, 403:
+                case 403:
+                    // The gateway can reject the connection before it even
+                    // sees a sign-in attempt. Re-pairing cannot fix a 403.
+                    throw AgentError.network(.relayBlocked)
+                case 401:
                     // An anonymous health check reaches the private gateway
                     // without transmitting a device ID or either credential.
                     if probe && anonymous { return Data() }

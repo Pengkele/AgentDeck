@@ -189,3 +189,107 @@ async def test_local_handoff_survives_a_transient_wan_outage(tmp_path, credentia
         assert host.worker is old
     finally:
         await host.shutdown(None)
+
+
+@pytest.fixture
+def secondary(monkeypatch):
+    async def wait(worker):
+        await worker._stop.wait()
+
+    monkeypatch.setattr(remote.stream.Stream, "run", wait)
+
+
+async def test_stream_consent_not_inherited_by_replacement_pairing(tmp_path, credentials, secondary):
+    pc, token = paired(tmp_path)
+    host = remote.Remote(tmp_path, pc)
+    auth = "Bearer " + token
+    host.restore()
+    assert host.worker and host.stream is None
+    assert not host.state()["streamEnabled"] and host.state()["streamStatus"] == "disabled"
+    with pytest.raises(ValueError):
+        await host.configure_stream("Bearer " + "B" * 43, True)
+    assert host.stream_target not in credentials
+    with pytest.raises(ValueError):
+        await host.configure_stream(auth, "false")
+    await host.configure_stream(auth, True)
+    original = host.stream
+    assert original and host.state()["streamStatus"] == "waiting"
+    assert credentials[host.stream_target] == pc.pairing_id.encode()
+    assert original._codec.route != host.worker._codec.route
+    assert host.stream._seed == remote.stream.seed(token, pc.device_id)
+    assert token not in str(host.state()) and ACCESS not in str(host.state())
+    host.restore()
+    assert host.stream is original
+    await host.configure(auth, "automatic")
+    assert host.stream is original
+    await host.shutdown(None)
+    assert original._stop.is_set()
+    after = remote.Remote(tmp_path, identity.Identity(tmp_path, lambda _: None))
+    after.restore()
+    assert after.stream is not None and after.stream._seed == original._seed
+    await after.shutdown(None)
+    replaced, newer = paired(tmp_path)
+    assert replaced.device_id == pc.device_id and newer != token
+    different = remote.Remote(tmp_path, replaced)
+    different.restore()
+    try:
+        assert different.stream is None
+        assert not different.state()["streamEnabled"]
+    finally:
+        await different.shutdown(None)
+
+
+async def test_independent_stream_works_without_primary_and_opt_out_sticks(tmp_path, credentials, secondary):
+    pc, token = paired(tmp_path)
+    host = remote.Remote(tmp_path, pc)
+    auth = "Bearer " + token
+    credentials.clear()
+    try:
+        host.restore()
+        assert not host.stream and not host.worker
+        await host.configure_stream(auth, True)
+        assert host.stream and not host.worker
+        assert host.state()["streamEnabled"] and not host.state()["enabled"]
+        assert not host.recovery()
+        old = host.stream
+        await host.configure_stream(auth, False)
+        host.restore()
+        assert old._stop.is_set() and host.stream is None
+        assert host.stream_target not in credentials
+        await host.configure_stream(auth, True)
+        previous = host.stream
+        await host.configure(auth, "")
+        host.restore()
+        assert previous._stop.is_set() and not host.worker and not host.stream
+        assert host.stream_target not in credentials
+        with pytest.raises(ValueError):
+            await host.configure_stream(auth, True)
+        credentials[remote.SITE_CREDENTIAL] = ACCESS.encode()
+        await host.configure(auth, "automatic")
+        host.restore()
+        assert host.worker and host.stream is None
+        await host.configure_stream(auth, True)
+        revoked = host.stream
+        pc.revoke()
+        host.reset()
+        assert revoked._stop.is_set() and host.stream_target not in credentials
+        assert host.stream is None and not host.worker
+    finally:
+        await host.shutdown(None)
+
+
+async def test_site_restore_failure_does_not_interrupt_stream(tmp_path, credentials, secondary):
+    pc, token = paired(tmp_path)
+    host = remote.Remote(tmp_path, pc)
+    credentials[host.stream_target] = pc.pairing_id.encode()
+    credentials[host.target] = pc.pairing_id.encode() + b"wrong-length"
+    try:
+        host.restore()
+        assert host.stream and not host.worker
+        assert host.state()["lastError"]
+        prior = host.stream
+        credentials.pop(host.target)
+        host.restore()
+        assert host.stream is prior and host.worker and not host.state()["lastError"]
+    finally:
+        await host.shutdown(None)

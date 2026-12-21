@@ -24,6 +24,8 @@ struct RemoteState: Codable, Hashable, Sendable {
     var autoDisabled: Bool? = nil
     var lastError: String? = nil
     var transportVersion: Int? = nil
+    var streamEnabled: Bool? = nil
+    var streamStatus: String? = nil
 }
 
 enum ConnectionMode: String, Codable, CaseIterable, Identifiable, Sendable {
