@@ -14,17 +14,19 @@ final class TeamFeed: ObservableObject {
         let revision: Int
         let active: Bool
         let online: Bool
+        let activity: TaskActivity?
         let attempt: Int
     }
 
     func follow(_ item: WorkItem, key: Scope, store: AgentStore) async {
-        if scope?.device != key.device || scope?.task != key.task ||
-            team?.round != key.round || team?.revision != key.revision {
+        let changed = scope?.device != key.device || scope?.task != key.task ||
+            team?.round != key.round || team?.revision != key.revision
+        if changed {
             team = nil
             error = nil
         }
+        if changed || !key.online || !key.active || scope?.activity != key.activity { live = false }
         scope = key
-        live = false
         guard key.active, key.online else { return }
         #if DEBUG && targetEnvironment(simulator)
         if !AgentXPreview.screen.isEmpty {
@@ -54,7 +56,11 @@ final class TeamFeed: ObservableObject {
                 if case AgentError.message = error { return }
             }
             let remote = key.device.flatMap { store.activeRoute($0) } == .relay
-            do { try await Task.sleep(for: .seconds(remote ? 8 : 4)) } catch { return }
+            // The normal state heartbeat already reports who is working. On
+            // mobile, that change restarts this task immediately. Between
+            // changes the local clock can advance without another roster GET.
+            let interval = remote ? (live ? 30 : 8) : 4
+            do { try await Task.sleep(for: .seconds(interval)) } catch { return }
         }
     }
 }
@@ -74,7 +80,7 @@ struct TaskTeamPanel: View {
     private var scope: TeamFeed.Scope {
         TeamFeed.Scope(device: store.selectedID, task: item.id, round: item.round,
                        revision: item.revision, active: phase == .active,
-                       online: store.isOnline, attempt: attempt)
+                       online: store.isOnline, activity: item.activity, attempt: attempt)
     }
 
     var body: some View {

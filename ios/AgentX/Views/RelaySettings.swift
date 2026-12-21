@@ -150,6 +150,11 @@ struct RelaySettings: View {
                     Label("扫码恢复外网", systemImage: "qrcode.viewfinder")
                 }
             }
+            if readiness.canRecover {
+                Button { diagnosing = true } label: {
+                    Label("网络诊断", systemImage: "network")
+                }
+            }
             if let actionTitle {
                 if requiresCode {
                     SecureField("专用中继接入码", text: $access)
@@ -197,11 +202,20 @@ struct RelaySettings: View {
             if readiness != .disabled {
                 Text(mode.wrappedValue == .local && canTest
                      ? "当前仅用本地连接。外出前可切换至「自动」。"
-                     : "自动模式支持蜂窝网络和 VPN。点右上角「···」可检查代理连接。")
+                     : "自动模式支持蜂窝网络和 VPN。可在「管理」中检查代理连接。")
             }
         }
         .disabled(working)
-        .navigationDestination(isPresented: $diagnosing) { RelayDiagnostics(id: id) }
+        .sheet(isPresented: $diagnosing) {
+            NavigationStack {
+                RelayDiagnostics(id: id)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { diagnosing = false }
+                        }
+                    }
+            }
+        }
         .confirmationDialog("关闭这台电脑的中继？", isPresented: $confirming, titleVisibility: .visible) {
             Button("关闭远程连接", role: .destructive) {
                 perform { try await store.configureRelay("", for: id) }
