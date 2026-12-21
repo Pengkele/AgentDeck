@@ -48,6 +48,9 @@ final class RelayEvidenceTests: XCTestCase {
         let result = evidence(remote: remote, siteAllowed: false, stream: passed)
         XCTAssertEqual(result.readiness, .verified)
         XCTAssertFalse(result.offerRecovery)
+        let awaitingConsent = evidence(remote: remote, siteAllowed: false, streamAllowed: false, online: false)
+        XCTAssertEqual(awaitingConsent.readiness, .needsPhone)
+        XCTAssertFalse(awaitingConsent.offerRecovery)
     }
 
     func testComputerHeartbeatIsNotAnEncryptedResponse() {

@@ -149,6 +149,18 @@ final class RemoteRelayTests: XCTestCase {
         }
     }
 
+    func testAnonymousBlockedHealthCheckStopsBeforeSendingAccess() async throws {
+        let peer = RelayPeer([(403, "<html>Sorry, you have been blocked</html>")])
+        do {
+            try await RemoteRelay.probe(access: nil) { try await peer.post($0) }
+            XCTFail("A gateway block cannot verify reachability")
+        } catch AgentError.network(.relayBlocked) {}
+        let requests = await peer.requests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertNil(requests.first?.value(forHTTPHeaderField: "OAI-Sites-Authorization"))
+        XCTAssertNil(requests.first?.httpBody)
+    }
+
     func testSiteDenialRedirectProxyAndUnexpectedContentAreDistinct() async throws {
         for status in [401, 403] {
             let peer = RelayPeer([(status, "untrusted site text")])

@@ -123,6 +123,7 @@ struct RelayEvidence {
         if let site, !site.success, !site.needsAccess, !siteAllowed, remote?.enabled == true {
             return .failed
         }
+        if remote?.streamEnabled == true && remote?.enabled == false { return .needsPhone }
         return .resolve(remote: remote, authorized: siteAllowed, online: online,
                         checking: false, passed: site?.success)
     }
@@ -190,6 +191,9 @@ struct RelaySettings: View {
             if state?.provisioned == true { return "与电脑直连后会自动开通。" }
             return store.canReuseRelay ? "可复用本机已有的中继。" : "电脑未预置中继。"
         case .needsPhone:
+            if state?.streamEnabled == true && state?.enabled == false {
+                return "电脑已开启备用中继，可在下方启用并验证。"
+            }
             if let check, !check.success, !check.message.isEmpty { return check.message }
             return state?.enabled == true ? "电脑已开通，iPhone 需要恢复授权。" : nil
         case .computerOffline:
@@ -216,6 +220,7 @@ struct RelaySettings: View {
         case .disabled: return "重新开启外网"
         case .needsComputer, .needsPhone:
             if !store.onlineIDs.contains(id) { return nil }
+            if state?.streamEnabled == true && state?.enabled == false { return nil }
             if let site = evidence.site, !site.success && !site.needsAccess { return nil }
             if state?.provisioned != true && store.canReuseRelay { return "使用已有中继" }
             return "开通专用中继"
