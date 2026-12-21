@@ -10,6 +10,12 @@
 
 **可达条件**　Windows 需要保持唤醒、账户已登录，手机能路由到这台电脑。锁屏后仍可工作。电脑关机、休眠、注销或两端网络隔离时无法通信。外出使用时，两端可加入已有的可信私网，例如 Tailscale。服务不自动创建公网端口映射，也不会静默修改电源策略。
 
+## 切换网络
+
+服务监听 TCP 47261，应用只连接 HTTPS。首次扫码会记录本机可用的私网地址。主机每 15 秒复查网卡，iPhone 在前台约每 8 秒同步，发现新地址会更新本机记录。旧地址不可用时，手机还会尝试在局域网用 Bonjour 重新发现同一台电脑。无线网络隔离、组网权限或防火墙可能阻止访问。
+
+只在家里用时，同一可信局域网就够了。若外出时没有现成的私人组网，可按 [Tailscale 的快速入门](https://tailscale.com/docs/how-to/quickstart) 将 [Windows](https://tailscale.com/docs/install/windows) 和 [iPhone](https://tailscale.com/docs/install/ios) 加入同一私人网络。AgentX 可以识别 [Tailscale 的 IPv4 地址](https://tailscale.com/docs/concepts/tailscale-ip-addresses)。两台设备都接入组网后，先在局域网同步一次，再切换到蜂窝网络验证。不要把本服务直接暴露给公网。
+
 ## 升级和回退
 
 服务与 iOS 分别发布。Windows 安装包名称、文件属性和手机读到的服务版本取自 `agentx.__version__`，协议版本由 `agentx.PROTOCOL` 单独管理。Windows 更新复用现有设备身份、配对和任务数据。旧的 AgentDeck 1.x 不能直接当作 AgentX 数据目录使用。

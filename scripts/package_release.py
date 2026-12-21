@@ -72,6 +72,8 @@ def bundle(directory: Path):
         target.write(ROOT / "docs" / "start.txt", "开始使用.txt", ZIP_DEFLATED)
         for doc in sorted((ROOT / "docs").glob("*.md")):
             target.write(doc, "docs/" + doc.name, ZIP_DEFLATED)
+        for image in sorted((ROOT / "docs" / "preview").glob("*.png")):
+            target.write(image, "docs/preview/" + image.name, ZIP_STORED)
         target.write(ROOT / "LICENSE", "LICENSE", ZIP_DEFLATED)
     with ZipFile(archive) as target:
         if target.testzip():

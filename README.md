@@ -4,6 +4,10 @@
 
 AgentDeck 2.0 的任务在你自己的 Windows 电脑上运行。负责人和监督人把讨论收敛成一份方案。你在手机上批准后，执行人才能改动项目。负责人汇总测试结果，你可以验收或要求再改一轮。
 
+![待办、方案审批、项目和团队分工](docs/preview/workflow.png)
+
+以上为 iPhone 模拟器演示数据。[查看完整界面与验收结果](docs/verification.md)
+
 ## 第一次使用
 
 1. 在已经登录 Codex、Claude Code 或 Antigravity CLI 的电脑上，以普通用户身份双击 `AgentX-Windows-2.0.0.exe`。它会自动安装、注册当前用户登录启动项并打开一次性二维码。Windows 若弹出防火墙提示，只给可信网络授权。
