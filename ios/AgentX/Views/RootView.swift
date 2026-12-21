@@ -22,6 +22,14 @@ struct RootView: View {
         .sheet(isPresented: $pairing) { PairingView() }
         .tint(AXPalette.accent)
         .onOpenURL { url in
+            if url.absoluteString == "agentx://pinned" {
+                tab = .inbox
+                if let device = store.selectedID ?? UserDefaults.standard.string(forKey: DeviceStorage.selectionKey),
+                   let task = store.widgetPins[device] {
+                    store.notificationRoute = NotificationRoute(deviceID: device, taskID: task)
+                }
+                return
+            }
             guard url.scheme == "agentx", let raw = url.host, let dest = AXTab(rawValue: raw) else { return }
             tab = dest
         }

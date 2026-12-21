@@ -88,7 +88,7 @@ extension AgentStore {
             WidgetCenter.shared.reloadAllTimelines()
             return
         }
-        let next = snapshot.widgetSummary(at: lastUpdated)
+        let next = snapshot.widgetSummary(at: lastUpdated, pinnedTaskID: pinnedTaskID)
         let old = WidgetSnapshot.load()
         guard old?.deviceName != next.deviceName || old?.decisions != next.decisions ||
               old?.running != next.running || old?.usage != next.usage || old?.activity != next.activity ||

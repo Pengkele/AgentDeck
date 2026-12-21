@@ -13,6 +13,9 @@ final class AgentStore: ObservableObject {
     @Published private(set) var errors: [String: String] = [:]
     @Published private(set) var onlineIDs: Set<String> = []
     @Published var notificationRoute: NotificationRoute?
+    @Published private(set) var widgetPins = UserDefaults.standard.dictionary(
+        forKey: "agentx.widgetPins.v1"
+    ) as? [String: String] ?? [:]
     @Published private var reads: [String: UUID] = [:]
     @Published private var writes: Set<String> = []
     @Published private var credentials: [String: DeviceCredential] = [:]
@@ -36,6 +39,15 @@ final class AgentStore: ObservableObject {
         return reads[selectedID] != nil || writes.contains(selectedID)
     }
     var canWrite: Bool { isOnline && snapshot?.protocolVersion == 1 }
+
+    var pinnedTaskID: String? { selectedID.flatMap { widgetPins[$0] } }
+
+    func toggleWidgetPin(_ task: String) {
+        guard let id = selectedID, snapshot?.tasks.contains(where: { $0.id == task }) == true else { return }
+        widgetPins[id] = widgetPins[id] == task ? nil : task
+        if !demo { UserDefaults.standard.set(widgetPins, forKey: "agentx.widgetPins.v1") }
+        updateWidget()
+    }
 
     func connectionMode(_ id: String) -> ConnectionMode { credentials[id]?.mode ?? .automatic }
 
@@ -331,6 +343,8 @@ final class AgentStore: ObservableObject {
 
     private func removeLocal(_ id: String) throws {
         try DeviceStorage.remove(id)
+        widgetPins[id] = nil
+        UserDefaults.standard.set(widgetPins, forKey: "agentx.widgetPins.v1")
         UserDefaults.standard.removeObject(forKey: updateKey(id))
         AgentAlerts.remove(deviceID: id, tasks: snapshots[id]?.tasks ?? [])
         stopRead(id)

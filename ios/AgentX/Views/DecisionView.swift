@@ -48,6 +48,17 @@ struct DecisionView: View {
                     if item.needsAction { actions(item) }
                 }
                 .toolbar {
+                    #if SHARED_WIDGETS || (DEBUG && targetEnvironment(simulator))
+                    ToolbarItem(placement: .topBarTrailing) {
+                        let pinned = store.pinnedTaskID == item.id
+                        Button {
+                            store.toggleWidgetPin(item.id)
+                        } label: {
+                            Image(systemName: pinned ? "pin.fill" : "pin")
+                        }
+                        .accessibilityLabel(pinned ? "取消固定到小组件" : "固定到小组件")
+                    }
+                    #endif
                     if !item.closed {
                         ToolbarItem(placement: .topBarTrailing) {
                             Menu {

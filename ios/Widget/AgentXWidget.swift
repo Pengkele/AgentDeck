@@ -30,7 +30,8 @@ private struct WidgetRoot: View {
 
     var body: some View {
         WidgetLayout(family: family, focus: focus, snapshot: entry.snapshot, now: entry.date)
-            .widgetURL(focus == .usage ? WidgetFocus.usage.destination : WidgetFocus.tasks.destination)
+            .widgetURL(focus == .usage ? WidgetFocus.usage.destination :
+                        (entry.snapshot?.taskLink ?? WidgetFocus.tasks.destination))
             .containerBackground(for: .widget) { WidgetBackdrop() }
     }
 }

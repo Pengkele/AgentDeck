@@ -3,7 +3,7 @@ import Foundation
 // This conversion also builds in the standard IPA so the privacy boundary can
 // be tested without App Group entitlements. Never share a raw Snapshot.
 extension Snapshot {
-    func widgetSummary(at date: Date) -> WidgetSnapshot {
+    func widgetSummary(at date: Date, pinnedTaskID: String? = nil) -> WidgetSnapshot {
         let review = tasks.filter { ["awaiting_plan", "awaiting_result", "failed"].contains($0.phase) }
         let active = tasks.filter {
             ["research", "planning", "executing", "verifying"].contains($0.phase)
@@ -11,19 +11,20 @@ extension Snapshot {
         let latestMember = active.filter { $0.activity != nil }.max {
             ($0.activity?.startedAt ?? 0) < ($1.activity?.startedAt ?? 0)
         }
-        let featured = latestMember ?? review.max { $0.updatedAt < $1.updatedAt }
-            ?? active.max { $0.updatedAt < $1.updatedAt }
+        let pinned = pinnedTaskID.flatMap { id in tasks.first { $0.id == id } }
+        let pending = review.max { $0.updatedAt < $1.updatedAt }
+        let featured = pinned ?? latestMember ?? pending ?? active.max { $0.updatedAt < $1.updatedAt }
         let rows = usage.enumerated().map { index, entry in
             Self.usageRow(index: index, entry: entry, date: date)
         }
         return WidgetSnapshot(
             updatedAt: date, deviceName: Self.shortLabel(name, fallback: "Windows"),
             decisions: review.count, running: active.count, usage: rows,
-            activity: featured.map { activityRow(for: $0) }
+            activity: featured.map { activityRow(for: $0, pinned: pinned != nil) }
         )
     }
 
-    private func activityRow(for task: WorkItem) -> WidgetActivity {
+    private func activityRow(for task: WorkItem, pinned: Bool) -> WidgetActivity {
         let project = projects.first { $0.id == task.projectId }?.name ?? ""
         let member = task.activity
         return WidgetActivity(
@@ -33,7 +34,7 @@ extension Snapshot {
             harness: member.map { Self.tool($0.harness) } ?? "",
             step: member?.stepLabel ?? "", round: member?.round ?? task.round,
             startedAt: member?.startedAt ?? task.updatedAt,
-            tokens: task.tokens.flatMap { $0 >= 0 ? $0 : nil }
+            tokens: task.tokens.flatMap { $0 >= 0 ? $0 : nil }, pinned: pinned
         )
     }
 

@@ -11,6 +11,10 @@ enum WidgetFocus: Equatable {
 }
 
 extension WidgetSnapshot {
+    var taskLink: URL {
+        activity?.pinned == true ? URL(string: "agentx://pinned")! : WidgetFocus.tasks.destination
+    }
+
     // Used exclusively by the widget gallery and simulator screenshot tests.
     static var widgetGallerySample: Self {
         WidgetSnapshot(
@@ -35,6 +39,7 @@ extension WidgetSnapshot {
 
     var tokenReading: String {
         if let tokens = activity?.tokens { return "本任务 " + compactTokens(tokens) }
+        if activity != nil { return "本任务用量未上报" }
         if let source = usage.first(where: { $0.tokens != nil }), let tokens = source.tokens {
             return source.name + " " + compactTokens(tokens)
         }
@@ -236,7 +241,7 @@ struct WidgetLayout: View {
         VStack(alignment: .leading, spacing: 10) {
             header(data)
             HStack(spacing: 12) {
-                Link(destination: WidgetFocus.tasks.destination) { activity(data) }
+                Link(destination: data.taskLink) { activity(data) }
                 Divider().frame(height: 76)
                 Link(destination: WidgetFocus.usage.destination) { readings(data, expanded: false) }
             }
@@ -247,7 +252,7 @@ struct WidgetLayout: View {
     private func large(_ data: WidgetSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             header(data)
-            Link(destination: WidgetFocus.tasks.destination) {
+            Link(destination: data.taskLink) {
                 HStack(alignment: .top) {
                     activity(data)
                     if let work = data.activity, work.startedAt > 0 {
@@ -315,10 +320,16 @@ struct WidgetLayout: View {
 
     private func inline(_ data: WidgetSnapshot) -> some View {
         if focus == .usage {
-            return Text("\(quota(data)) · \(data.tokenReading)")
+            if let work = data.activity {
+                if let tokens = work.tokens { return Text("本任务 \(compactTokens(tokens))") }
+                return Text("任务用量未上报")
+            }
+            return Text(quota(data))
         }
-        let suffix = data.activity?.memberDetail ?? "待决定 \(data.decisions)"
-        return Text("\(headline(data)) \(suffix)")
+        if let work = data.activity {
+            return Text(work.member.isEmpty ? work.phaseLabel : "\(work.phaseLabel) · \(work.member)")
+        }
+        return Text("待决定 \(data.decisions)")
     }
 
     private func rectangle(_ data: WidgetSnapshot) -> some View {

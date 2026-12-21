@@ -23,6 +23,7 @@ struct WidgetActivity: Codable, Hashable, Sendable {
     let round: Int
     let startedAt: Int
     var tokens: Int? = nil
+    var pinned: Bool? = nil
 }
 
 struct WidgetSnapshot: Codable, Hashable, Sendable {

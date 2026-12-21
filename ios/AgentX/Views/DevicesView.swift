@@ -168,16 +168,20 @@ struct DeviceView: View {
             } footer: {
                 if let message = store.errors[device.id] { Text(message) }
             }
+            .listRowBackground(AXPalette.panel)
             if snapshot?.remote != nil || store.hasRelay(device.id) {
                 RelaySettings(id: device.id)
+                    .listRowBackground(AXPalette.panel)
             }
             if let snapshot {
                 ServiceVersion(snapshot: snapshot)
+                    .listRowBackground(AXPalette.panel)
                 Section("本机工具") {
                     ForEach(snapshot.harnesses) { tool in
                         ToolSummary(tool: tool)
                     }
                 }
+                .listRowBackground(AXPalette.panel)
             }
             Section {
                 Button("解除配对", role: .destructive) {
@@ -191,6 +195,7 @@ struct DeviceView: View {
                     }
                 }
             }
+            .listRowBackground(AXPalette.panel)
         }
         .disabled(busy)
         .axPage()

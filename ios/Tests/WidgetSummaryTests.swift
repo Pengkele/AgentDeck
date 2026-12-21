@@ -24,6 +24,23 @@ final class WidgetSummaryTests: XCTestCase {
                         tasks: tasks, usage: usage, urls: ["https://private.local"])
     }
 
+    func testPinCanTrackCompletedTaskWithoutSharingItsID() throws {
+        var closed = item("completed", at: 101)
+        closed.tokens = 84_721
+        let current = item("executing", at: 120, actorName: "验收")
+        let state = device([current, closed])
+        let pinned = state.widgetSummary(at: time, pinnedTaskID: closed.id)
+        XCTAssertEqual(pinned.running, 1)
+        XCTAssertEqual(pinned.activity?.phase, "completed")
+        XCTAssertEqual(pinned.activity?.tokens, 84_721)
+        XCTAssertEqual(pinned.activity?.pinned, true)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(pinned), as: UTF8.self).contains("private"))
+        let fallback = state.widgetSummary(at: time, pinnedTaskID: "absent")
+        XCTAssertEqual(fallback.activity?.phase, "executing")
+        XCTAssertNotEqual(fallback.activity?.pinned, true)
+        XCTAssertNil(fallback.activity?.tokens)
+    }
+
     func testLatestRunningMemberWinsWithoutLeakingTaskOrModelDetails() throws {
         var executing = item("executing", at: 600, actorName: "客户端")
         executing.tokens = 1_234
