@@ -1,0 +1,33 @@
+name: AgentX Windows
+on:
+  workflow_dispatch:
+  push:
+    paths: ["agentx/**", "scripts/*Windows*.ps1", "scripts/*release*.py", "tests/**", "requirements-windows.txt", "pyproject.toml", ".github/workflows/host.yml"]
+  pull_request:
+    paths: ["agentx/**", "scripts/*Windows*.ps1", "scripts/*release*.py", "tests/**", "requirements-windows.txt", "pyproject.toml", ".github/workflows/host.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  service:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-windows.txt
+      - run: python -m pip install -r requirements-windows.txt
+      - run: python -m pytest -q
+      - run: ./scripts/Build-Windows.ps1 -Python python
+      - uses: actions/upload-artifact@v6
+        with:
+          name: AgentX-Windows
+          path: dist/AgentX-Windows-*
+          compression-level: 0
+          if-no-files-found: error

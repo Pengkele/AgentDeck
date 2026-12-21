@@ -1,0 +1,20 @@
+[project]
+name = "agentx-host"
+dynamic = ["version"]
+requires-python = ">=3.14"
+description = "Personal Windows agent coordinator for AgentX"
+dependencies = [
+  "aiohttp>=3.13.3,<4", "cryptography>=46,<52", "qrcode>=8.2,<9",
+  "psutil>=7.2,<8", "zeroconf>=0.148,<0.160",
+]
+
+[tool.setuptools.dynamic]
+version = {attr = "agentx.__version__"}
+
+[tool.setuptools]
+packages = ["agentx"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+asyncio_mode = "auto"
+testpaths = ["tests"]
