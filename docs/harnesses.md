@@ -2,6 +2,12 @@
 
 AgentX 使用登录 Windows 的用户已经安装的命令行工具。账号和 API 设置留在电脑上。手机选择工具、模型和思考强度，不能指定程序路径、Shell 命令或权限参数。工作目录必须是服务发现并在执行前重新核对的项目。
 
+## Windows 无人值守
+
+AgentX 发起的 Codex 进程固定使用非交互审批。手机批准方案后，项目内的常规执行无需再次点击。服务优先请求 MXC，旧版沙盒使用受限制的用户令牌，避免代理端口变化时重复发起管理员初始化。显式指定只用 MXC 的配置会保留。AgentX 不改全局 Codex 配置、系统防火墙和 UAC，不替用户批准提权。组织策略禁止所选实现时，工具可能返回权限错误。
+
+受限令牌回退的网络隔离弱于管理员预配置的旧沙盒，也不支持禁止读取指定路径。仅用于受信任的项目。适用条件见 [Codex Windows 沙盒](https://learn.chatgpt.com/docs/windows/windows-sandbox)。验收人与监督人使用相同的只读权限，自定义名称或职责不能改变这一点。
+
 ## 手机能选择什么
 
 | 工具 | 模型与强度来源 | 账号来源 |
@@ -45,9 +51,12 @@ python scripts/check_harnesses.py --role executor codex claude agy
 
 在 Windows 上已用 Codex 0.179.0、Claude Code 2.1.353 和 agy 1.6.1 验证这两条路径。模拟服务每次请求固定返回 20 个 token 的用量。测试未使用真实账号推理，也未核验真实计费。
 
-以下两条命令还会让 agy 的模拟服务请求写入一个临时测试文件，验证负责人被阻止、执行人可写入。文件随临时目录清理。
+以下命令还会让本机模拟服务请求写入一个临时测试文件，验证负责人和验收人被阻止、执行人可写入。Codex 探针需使用支持 exec_command 的 Windows 版本。文件随临时目录清理。
 
 ```powershell
+python scripts/check_harnesses.py codex --role lead --probe-edits
+python scripts/check_harnesses.py codex --role executor --probe-edits
+python scripts/check_harnesses.py codex --role acceptor --probe-edits
 python scripts/check_harnesses.py agy --probe-edits
 python scripts/check_harnesses.py agy --role executor --probe-edits
 ```

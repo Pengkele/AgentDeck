@@ -8,18 +8,29 @@ GET /v1/state → Snapshot。同一台设备一次拉取所有数据。未配置
 
 ```
 Snapshot { deviceId:String, name:String, version:String, protocolVersion:Int, updatedAt:Int, urls:[String]?,
-           harnesses:[Harness], projects:[Project], tasks:[Task], usage:[Usage] }
+           harnesses:[Harness], projects:[Project], tasks:[Task], usage:[Usage], teamVersion:Int?, remote:Remote? }
+Remote {enabled:Bool, status:String, provisioned:Bool?}
 Harness { id:String, name:String, version:String, auth:String, models:[Model], efforts:[String], canRun:Bool, reason:String }
 Model { id:String, efforts:[String] }
 Project { id:String, name:String, path:String, harnesses:[String], updatedAt:Int, config:Config? }
-Config { lead:Binding, supervisors:[Binding], executors:[Binding], scout:Binding, minutes:Int, schedule:Schedule }
+Config { lead:Binding, supervisors:[Binding], executors:[Binding], scout:Binding, minutes:Int, schedule:Schedule,
+         coLeads:[Binding]?, additionalScouts:[Binding]?, acceptors:[Binding]? }
 Schedule { unit:String, every:Int }
-Binding { harness:String, model:String, effort:String }
-Task { id:String, projectId:String, goal:String, phase:String, plan:String, report:String, revision:Int, updatedAt:Int, createdAt:Int, round:Int }
+Binding { harness:String, model:String, effort:String, title:String?, instructions:String? }
+Task { id:String, projectId:String, goal:String, phase:String, plan:String, report:String, revision:Int, updatedAt:Int, createdAt:Int, round:Int,
+       activity:Activity?, tokens:Int?, tokenBreakdown:[TaskTokenUsage]? }
+Activity {role:String, number:Int, count:Int, title:String, harness:String, step:String, round:Int, startedAt:Int}
+TaskTokenUsage {role:String, number:Int, harness:String, model:String, tokens:Int, calls:Int}
 Usage { harness:String, label:String, usedPercent:Double?, resetsAt:Int?, tokens:Int?, cost:Double?, detail:String }
 ```
 
-harness 为 codex、claude 或 agy，model 或 effort 空字符串为跟随本机默认。可选择本机已有模型，兼容自定义 API 别名。1–8 名执行、1–4 名监督，minutes 1–1440，unit 为 off、hour、day、week 或 month，every 1–99。usage 用量为 0–100 已用百分比，cost 为美元。phase 为 research、planning、awaiting_plan、executing、verifying、awaiting_result、completed、cancelled、failed。相同项目只允许一个未结任务。
+harness 为 codex、claude 或 agy，model 或 effort 空字符串为跟随本机默认。可选择本机已有模型，兼容自定义 API 别名。minutes 1–1440，unit 为 off、hour、day、week 或 month，every 1–99。usage 用量为 0–100 已用百分比，cost 为美元。phase 为 research、planning、awaiting_plan、executing、verifying、awaiting_result、completed、cancelled、failed。相同项目只允许一个未结任务。
+
+teamVersion 为 2 时，lead、scout 各为首位，coLeads 和 additionalScouts 各 0–31 人。executors 和 supervisors 各 1–32 人，acceptors 为 0–32 人，空数组沿用监督人验收。保存时显式提交三个新数组。title 最长 40 个 Unicode 码点，instructions 最长 1000 个。未声明支持新版团队时，手机保留旧格式与 1–8 名执行、1–4 名监督的限制。配置写入上限 2 MiB。
+
+activity 仅在成员调用期间出现，序号从 1 开始。任务 tokens 与 tokenBreakdown 只包含工具实际返回的用量，跨轮累计，未上报的旧任务不补零。成员进度和用量变化不会改变审批 revision。
+
+仅直连允许 PUT /v1/remote，发送 {access:String}。automatic 表示取用 Windows 预置凭据，空串表示关闭。成功返回 {enabled:Bool,access:String?}，只在开启时向认证手机返回站点凭据。状态接口只返回是否已配置和 disabled、connecting、online、offline。详见[中继与直连](relay.md)。
 
 以下写请求成功均返回 {ok:true}，随后重拉状态。配置必须在提交前保存。
 
