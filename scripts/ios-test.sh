@@ -88,6 +88,7 @@ if [[ -n "${AGENTX_STREAM_FIXTURE:-}" ]]; then
 else
   [[ ! -e "$app/AgentXStreamConsent.bin" ]]
 fi
+xcrun --sdk macosx swiftc scripts/ios-check-preview.swift -o "$build/check-preview"
 xcrun simctl install "$device" "$app"
 echo "Starting screen capture at $(date -u)"
 for color in light dark; do
@@ -95,8 +96,24 @@ for color in light dark; do
   for screen in inbox review organization members mascots projects team usage devices scan connection voice; do
     xcrun simctl launch --terminate-running-process "$device" com.pengkele.agentdeck.native \
       -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN -AgentXPreview -Screen "$screen"
+    # Cold launch may return before SwiftUI has drawn the first frame.
+    # Save only a rendered preview. Never overwrite an earlier good image
+    # with the white or black launch screen.
     sleep 2
-    xcrun simctl io "$device" screenshot "$shots/$color-$screen.png"
+    for attempt in {1..6}; do
+      frame="$build/frame-$color-$screen-$attempt.png"
+      xcrun simctl io "$device" screenshot "$frame"
+      if "$build/check-preview" "$frame"; then
+        mv "$frame" "$shots/$color-$screen.png"
+        break
+      fi
+      if [[ "$attempt" == 6 ]]; then
+        echo "No visible preview for $color-$screen" >&2
+        exit 1
+      fi
+      echo "Waiting for visible content on $color-$screen"
+      sleep 2
+    done
     if [[ "$color" == "light" && ("$screen" == "organization" || "$screen" == "mascots") ]]; then
       # Only original vector art and the synthetic project above are recorded.
       xcrun simctl io "$device" recordVideo --codec=h264 "$shots/$screen.mp4" &
