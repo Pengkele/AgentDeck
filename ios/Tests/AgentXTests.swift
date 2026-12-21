@@ -125,15 +125,12 @@ final class AgentXTests: XCTestCase {
     #endif
 
     func testPinnedTLSAndRedirectRejection() async throws {
-        struct Peer: Decodable {
-            let origin: String
-            let pin: String
-        }
-        guard let url = Bundle(for: AgentXTests.self).url(forResource: "PinTest", withExtension: "json") else {
+        guard let fixture = Bundle.main.object(forInfoDictionaryKey: "AgentXTLSFixture") as? [String: String] else {
             throw XCTSkip("Run bash scripts/ios-test.sh for the temporary TLS peer.")
         }
-        let fixture = try JSONDecoder().decode(Peer.self, from: Data(contentsOf: url))
-        let api = try await AgentAPI.reachable(urls: [fixture.origin], pin: fixture.pin)
+        let origin = try XCTUnwrap(fixture["origin"])
+        let expected = try XCTUnwrap(fixture["pin"])
+        let api = try await AgentAPI.reachable(urls: [origin], pin: expected)
         let response = try await api.request("/v1/state", token: "simulator-test")
         XCTAssertEqual(try JSONDecoder().decode([String: Bool].self, from: response)["test"], true)
         do {
@@ -141,7 +138,7 @@ final class AgentXTests: XCTestCase {
             XCTFail("The request followed an unexpected redirect.")
         } catch AgentError.rejected(302, _) { }
 
-        let mismatch = try AgentAPI(baseURL: fixture.origin, fingerprint: pin)
+        let mismatch = try AgentAPI(baseURL: origin, fingerprint: pin)
         do {
             _ = try await mismatch.request("/v1/state", token: "simulator-test")
             XCTFail("A different certificate pin was accepted.")

@@ -5,21 +5,23 @@ cd "$(dirname "$0")/.."
 
 build="$PWD/build/ios"
 shots="$build/screenshots"
-fixture="$PWD/ios/Tests/build/PinTest.json"
-mkdir -p "$shots" "$(dirname "$fixture")"
+fixture="$build/PinTest.json"
+mkdir -p "$shots"
 
 # Pick an installed iPhone/runtime pair without hardcoding Xcode image models.
+sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
 read -r model runtime < <(xcrun simctl list devices available -j | python3 -c '
-import json, sys
+import json, re, sys
 devices = json.load(sys.stdin)["devices"]
 choices = [
-    (tuple(map(int, runtime.split(".iOS-")[1].split("-"))), "Pro" not in d["name"],
+    (tuple(map(int, runtime.split(".iOS-")[1].split("-"))), bool(re.fullmatch(r"iPhone \d+", d["name"])),
      d["deviceTypeIdentifier"], runtime)
     for runtime, rows in devices.items() if ".iOS-" in runtime
+    if int(runtime.split(".iOS-")[1].split("-")[0]) <= int(sys.argv[1].split(".")[0])
     for d in rows if d["name"].startswith("iPhone") and d["isAvailable"]
 ]
 print(*max(choices)[2:])
-')
+' "$sdk")
 device="$(xcrun simctl create AgentX-CI "$model" "$runtime")"
 cleanup() {
   if [[ -n "${server:-}" ]]; then kill "$server" 2>/dev/null || true; fi
@@ -27,7 +29,10 @@ cleanup() {
   xcrun simctl delete "$device" || true
 }
 trap cleanup EXIT
-xcrun simctl bootstatus "$device" -b
+echo "Starting $model on $runtime at $(date -u)"
+# Let CoreSimulator start while Xcode compiles. Xcode waits for the selected
+# simulator before launching the test host.
+xcrun simctl boot "$device"
 rm -f "$fixture"
 python3 scripts/ios-pin-test.py "$fixture" &
 server=$!
@@ -39,22 +44,26 @@ done
 [[ -s "$fixture" ]]
 
 # Scope the loopback exception to the simulator's debug build.
-python3 - "$build/TestApp.plist" <<'PY'
+python3 - "$build/TestApp.plist" "$fixture" <<'PY'
 from pathlib import Path
-import plistlib, sys
+import json, plistlib, sys
 plist = plistlib.loads(Path("ios/Config/App.plist").read_bytes())
 exceptions = plist["NSAppTransportSecurity"]["NSExceptionDomains"]
 exceptions["127.0.0.1"] = {"NSExceptionAllowsInsecureHTTPLoads": True}
+plist["AgentXTLSFixture"] = json.loads(Path(sys.argv[2]).read_text())
 Path(sys.argv[1]).write_bytes(plistlib.dumps(plist))
 PY
 (cd ios && xcodegen generate --spec project.yml)
-xcodebuild -quiet -project ios/AgentX.xcodeproj -scheme AgentX \
-  -configuration Debug -destination "platform=iOS Simulator,id=$device" \
-  -derivedDataPath "$build/Simulator" -parallel-testing-enabled NO \
-  AGENTX_APP_PLIST="$build/TestApp.plist" test
+echo "Building simulator tests at $(date -u)"
+options=(-project ios/AgentX.xcodeproj -scheme AgentX
+  -configuration Debug -destination "platform=iOS Simulator,id=$device"
+  -derivedDataPath "$build/Simulator" -parallel-testing-enabled NO
+  AGENTX_APP_PLIST="$build/TestApp.plist")
+xcodebuild "${options[@]}" build-for-testing
 app="$build/Simulator/Build/Products/Debug-iphonesimulator/AgentX.app"
-test -s "$app/PlugIns/AgentXTests.xctest/PinTest.json"
+/usr/libexec/PlistBuddy -c 'Print :AgentXTLSFixture:pin' "$app/Info.plist" >/dev/null
 xcrun simctl install "$device" "$app"
+echo "Starting screen capture at $(date -u)"
 for color in light dark; do
   xcrun simctl ui "$device" appearance "$color"
   for screen in inbox review projects team usage devices scan; do
@@ -64,3 +73,6 @@ for color in light dark; do
     xcrun simctl io "$device" screenshot "$shots/$color-$screen.png"
   done
 done
+xcrun simctl terminate "$device" com.pengkele.agentdeck.native || true
+xcodebuild "${options[@]}" -test-timeouts-enabled YES \
+  -default-test-execution-time-allowance 60 test-without-building

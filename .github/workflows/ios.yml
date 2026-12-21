@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: iphone-${{ github.ref }}
+  group: ios-packages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -33,14 +33,15 @@ jobs:
           xcodegen --version
       - name: Build and validate both device packages
         run: bash scripts/ios-package.sh
-      - name: Run XCTest and capture the interface
-        run: bash scripts/ios-test.sh
       - uses: actions/upload-artifact@v6
         with:
           name: AgentX-iOS
           path: dist/ios/
           if-no-files-found: error
           compression-level: 0
+      - name: Run XCTest and capture the interface
+        timeout-minutes: 10
+        run: bash scripts/ios-test.sh
       - uses: actions/upload-artifact@v6
         if: always()
         with:

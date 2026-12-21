@@ -195,7 +195,7 @@ private struct TeamEditor: View {
                     Button("移除最后一名执行", role: .destructive) { config.executors.removeLast() }
                 }
             } label: {
-                Label("调整人数", systemImage: "person.2.badge.gearshape")
+                Label("调整人数", systemImage: "person.2")
             }
         } header: {
             Text(project.name).textCase(nil)
@@ -277,12 +277,15 @@ private struct TeamEditor: View {
 private func effortName(_ value: String) -> String {
     switch value {
     case "": return "跟随默认"
+    case "none": return "关闭"
     case "minimal": return "最少"
     case "low": return "低"
     case "medium": return "中"
     case "high": return "高"
     case "xhigh": return "很高"
     case "max": return "最高"
+    case "ultra": return "超高"
+    case "persistent": return "持续"
     default: return value
     }
 }
@@ -311,6 +314,9 @@ private struct RoleEditor: View {
     private var validName: Bool {
         if !custom { return true }
         let id = member.model
+        if ["sk-", "github_pat_", "ghp_", "aiza"].contains(where: { id.lowercased().hasPrefix($0) }) {
+            return false
+        }
         return !id.contains("..") && !id.contains("//")
             && id.range(of: #"^[A-Za-z0-9][A-Za-z0-9_./:\[\]-]{0,159}$"#, options: .regularExpression) != nil
     }
@@ -366,7 +372,7 @@ private struct RoleEditor: View {
                                     if !choices.contains(member.effort) { member.effort = "" }
                                 }
                             if !validName && !member.model.isEmpty {
-                                Text("请检查模型 ID，最长 160 个字符。")
+                                Text("请输入模型 ID，最长 160 个字符。无需填写密钥。")
                                     .font(.footnote)
                                     .foregroundStyle(AXPalette.danger)
                             }

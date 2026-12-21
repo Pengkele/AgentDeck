@@ -17,6 +17,7 @@ final class AgentStore: ObservableObject {
     @Published private var writes: Set<String> = []
     private var credentials: [String: DeviceCredential] = [:]
     private var foreground: Task<Void, Never>?
+    private var polls: [String: Task<Void, Never>] = [:]
     private var network: NWPathMonitor?
     private var lastPersisted: [String: Date] = [:]
     private let demo: Bool
@@ -92,7 +93,7 @@ final class AgentStore: ObservableObject {
             Task { @MainActor in
                 guard let self, let monitor, self.network === monitor else { return }
                 if path.status == .satisfied {
-                    await self.syncAll()
+                    self.pollDevices()
                 } else {
                     self.onlineIDs.removeAll()
                 }
@@ -102,8 +103,22 @@ final class AgentStore: ObservableObject {
         foreground = Task { [weak self] in
             await self?.restore()
             while !Task.isCancelled {
-                await self?.syncAll()
+                self?.pollDevices()
                 try? await Task.sleep(for: .seconds(8))
+            }
+        }
+    }
+
+    // Each machine has at most one heartbeat in flight. An unreachable laptop
+    // must not delay approval and completion alerts from another computer.
+    private func pollDevices() {
+        for device in devices {
+            let id = device.id
+            guard reads[id] == nil, polls[id] == nil, !writes.contains(id) else { continue }
+            polls[id] = Task { [weak self] in
+                guard !Task.isCancelled else { return }
+                try? await self?.fetch(id)
+                if !Task.isCancelled { self?.polls[id] = nil }
             }
         }
     }
@@ -112,6 +127,8 @@ final class AgentStore: ObservableObject {
         guard !demo else { return }
         foreground?.cancel()
         foreground = nil
+        for poll in polls.values { poll.cancel() }
+        polls.removeAll()
         network?.cancel()
         network = nil
         onlineIDs.removeAll()
@@ -216,7 +233,9 @@ final class AgentStore: ObservableObject {
 
     private func removeLocal(_ id: String) throws {
         try DeviceStorage.remove(id)
+        UserDefaults.standard.removeObject(forKey: updateKey(id))
         AgentAlerts.remove(deviceID: id, tasks: snapshots[id]?.tasks ?? [])
+        polls.removeValue(forKey: id)?.cancel()
         reads[id] = nil
         credentials[id] = nil
         devices.removeAll { $0.id == id }
@@ -275,6 +294,23 @@ final class AgentStore: ObservableObject {
 
     func installUpdate(_ id: String, version: String) async throws {
         try await change(id, path: "/v1/update", body: JSONEncoder().encode(["version": version]))
+        // An accepted download isn't proof the new Windows worker started.
+        UserDefaults.standard.set(version, forKey: updateKey(id))
+    }
+
+    private func updateKey(_ id: String) -> String {
+        "agentx.pendingVersion.v1." + id
+    }
+
+    private func serviceNotice(_ state: Snapshot) -> String? {
+        guard state.protocolVersion == 1 else { return AgentError.incompatible.localizedDescription }
+        let key = updateKey(state.deviceId)
+        guard let target = UserDefaults.standard.string(forKey: key) else { return nil }
+        if state.version.compare(target, options: .numeric) == .orderedAscending {
+            return "尚未确认升级至 \(target)，当前运行 \(state.version)。"
+        }
+        UserDefaults.standard.removeObject(forKey: key)
+        return nil
     }
 
     private func projectDevice(_ project: String) throws -> String {
@@ -371,7 +407,7 @@ final class AgentStore: ObservableObject {
             snapshots[id] = value
             lastSync[id] = now
             onlineIDs.insert(id)
-            errors[id] = value.protocolVersion == 1 ? nil : AgentError.incompatible.localizedDescription
+            errors[id] = serviceNotice(value)
             // Avoid rewriting full task history on every idle heartbeat.
             old?.updatedAt = value.updatedAt
             if old != value || now.timeIntervalSince(lastPersisted[id] ?? .distantPast) >= 120 {
