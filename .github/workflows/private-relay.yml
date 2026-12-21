@@ -1,0 +1,37 @@
+name: AgentX private relay build check
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['relay/standalone/export_clients.py', '.github/workflows/private-relay.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare an isolated build with a reserved example hostname
+        run: |
+          python3 - <<'PY'
+          from relay.standalone.export_clients import export
+          from pathlib import Path
+          import os, hashlib, secrets
+          digest = hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest()
+          export('bridge.example.net', digest, '65535.0.0', Path(os.environ['RUNNER_TEMP']) / 'sample')
+          PY
+      - name: Compile sample variants without publishing them
+        run: |
+          command -v xcodegen || brew install xcodegen
+          cd "$RUNNER_TEMP/sample"
+          bash scripts/ios-package.sh
+          test -s dist/ios/AgentX-65535.0.0-Sideloadly.ipa
+          test -s dist/ios/AgentX-65535.0.0-Widgets.ipa
