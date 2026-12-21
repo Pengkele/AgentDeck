@@ -89,7 +89,11 @@ extension AgentStore {
             return
         }
         let usage = snapshot.usage.map { item in
-            let name = snapshot.harnesses.first { $0.id == item.harness }?.name ?? item.harness
+            var name = snapshot.harnesses.first { $0.id == item.harness }?.name ?? item.harness
+            if item.harness == "agy" {
+                if item.detail.contains("Gemini") { name = "agy · Gemini" }
+                if item.detail.contains("Claude") { name = "agy · Claude" }
+            }
             let remaining = item.usedPercent.map { max(0, min(1, 1 - $0 / 100)) }
             var parts: [String] = []
             if let remaining {

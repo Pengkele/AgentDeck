@@ -1,6 +1,7 @@
 import BackgroundTasks
 import Combine
 import Foundation
+import Network
 import UserNotifications
 
 @MainActor
@@ -16,6 +17,8 @@ final class AgentStore: ObservableObject {
     @Published private var writes: Set<String> = []
     private var credentials: [String: DeviceCredential] = [:]
     private var foreground: Task<Void, Never>?
+    private var network: NWPathMonitor?
+    private var lastPersisted: [String: Date] = [:]
     private let demo: Bool
     private var unlocked = false
 
@@ -32,19 +35,22 @@ final class AgentStore: ObservableObject {
 
     init() {
         demo = false
-        restore()
     }
 
-    private func restore() {
+    private func restore() async {
         guard !demo, !unlocked else { return }
         do {
-            let saved = try DeviceStorage.credentials()
-            credentials = Dictionary(uniqueKeysWithValues: saved.map { ($0.device.id, $0) })
-            devices = saved.map(\.device)
-            for device in devices {
-                guard let cache = DeviceStorage.cached(device.id) else { continue }
-                snapshots[device.id] = cache.snapshot
-                lastSync[device.id] = cache.received
+            let saved = try await DeviceStorage.restore()
+            guard !unlocked else { return }
+            for (credential, cache) in saved {
+                let id = credential.device.id
+                credentials[id] = credential
+                devices.append(credential.device)
+                if let cache {
+                    snapshots[id] = cache.snapshot
+                    lastSync[id] = cache.received
+                    lastPersisted[id] = cache.received
+                }
             }
             if let id = UserDefaults.standard.string(forKey: DeviceStorage.selectionKey), credentials[id] != nil {
                 selectedID = id
@@ -79,8 +85,22 @@ final class AgentStore: ObservableObject {
 
     func start() {
         guard !demo, foreground == nil else { return }
-        restore()
+        onlineIDs.removeAll()
+        let monitor = NWPathMonitor()
+        network = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            Task { @MainActor in
+                guard let self, let monitor, self.network === monitor else { return }
+                if path.status == .satisfied {
+                    await self.syncAll()
+                } else {
+                    self.onlineIDs.removeAll()
+                }
+            }
+        }
+        monitor.start(queue: .main)
         foreground = Task { [weak self] in
+            await self?.restore()
             while !Task.isCancelled {
                 await self?.syncAll()
                 try? await Task.sleep(for: .seconds(8))
@@ -92,12 +112,16 @@ final class AgentStore: ObservableObject {
         guard !demo else { return }
         foreground?.cancel()
         foreground = nil
+        network?.cancel()
+        network = nil
         onlineIDs.removeAll()
         scheduleRefresh()
     }
 
     nonisolated static var refreshIdentifier: String {
-        (Bundle.main.bundleIdentifier ?? "com.pengkele.agentdeck.native") + ".refresh"
+        // A sideloading tool can rewrite the bundle ID during signing.
+        let permits = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String]
+        return permits?.first ?? (Bundle.main.bundleIdentifier ?? "com.pengkele.agentdeck.native") + ".refresh"
     }
 
     private func scheduleRefresh() {
@@ -109,7 +133,7 @@ final class AgentStore: ObservableObject {
 
     func backgroundRefresh() async {
         guard !demo else { return }
-        restore()
+        await restore()
         scheduleRefresh()
         await syncAll()
     }
@@ -137,6 +161,7 @@ final class AgentStore: ObservableObject {
 
     func pair(_ text: String) async throws {
         struct Result: Decodable { let token: String; let deviceId: String }
+        await restore()
         guard !demo, unlocked else { throw AgentError.credentials }
         let code = try PairingCode.parse(text)
         let id = code.deviceId
@@ -198,6 +223,7 @@ final class AgentStore: ObservableObject {
         onlineIDs.remove(id)
         snapshots[id] = nil
         lastSync[id] = nil
+        lastPersisted[id] = nil
         errors[id] = nil
         if selectedID == id {
             selectedID = devices.first?.id
@@ -298,15 +324,20 @@ final class AgentStore: ObservableObject {
 
     private func state(_ entry: DeviceCredential) async throws -> (AgentAPI, Data) {
         let preferred = try endpoint(entry)
+        let device = entry.device
+        let multiRoute = !onlineIDs.contains(device.id) && device.urls.count > 1
         do {
+            if multiRoute {
+                let api = try await AgentAPI.reachable(urls: device.urls, pin: device.fingerprint)
+                return (api, try await api.request("/v1/state", token: entry.token))
+            }
             return (preferred, try await preferred.request("/v1/state", token: entry.token))
         } catch let error as AgentError {
             switch error {
             case .offline, .identity: break
             default: throw error
             }
-            let device = entry.device
-            var urls = Set(device.urls.dropFirst())
+            var urls: Set<String> = multiRoute ? [] : Set(device.urls.dropFirst())
             if let local = await BonjourLookup().endpoint(for: device.id) { urls.insert(local) }
             urls.remove(preferred.baseURL)
             guard !urls.isEmpty else { throw error }
@@ -325,12 +356,13 @@ final class AgentStore: ObservableObject {
             try Task.checkCancellation()
             guard reads[id] == nonce, credentials[id]?.token == current.token else { return }
             let value = try Self.decodeSnapshot(data, expectedID: id)
-            let old = snapshots[id]
+            var old = snapshots[id]
             let now = Date()
-            if api.baseURL != current.device.urls.first || current.device.name != value.name {
+            let routes = Self.routes(via: api, advertised: value.urls, saved: current.device.urls)
+            if routes != current.device.urls || current.device.name != value.name {
                 var updated = current
                 updated.device.name = value.name
-                updated.device.urls = [api.baseURL] + current.device.urls.filter { $0 != api.baseURL }.prefix(31)
+                updated.device.urls = routes
                 if (try? DeviceStorage.save(updated)) != nil {
                     credentials[id] = updated
                     if let index = devices.firstIndex(where: { $0.id == id }) { devices[index] = updated.device }
@@ -340,7 +372,13 @@ final class AgentStore: ObservableObject {
             lastSync[id] = now
             onlineIDs.insert(id)
             errors[id] = value.protocolVersion == 1 ? nil : AgentError.incompatible.localizedDescription
-            try? DeviceStorage.store(.init(snapshot: value, received: now))
+            // Avoid rewriting full task history on every idle heartbeat.
+            old?.updatedAt = value.updatedAt
+            if old != value || now.timeIntervalSince(lastPersisted[id] ?? .distantPast) >= 120 {
+                if (try? DeviceStorage.store(.init(snapshot: value, received: now))) != nil {
+                    lastPersisted[id] = now
+                }
+            }
             if id == selectedID { updateWidget() }
             if let old, value.protocolVersion == 1, old.protocolVersion == 1, old.tasks != value.tasks {
                 AgentAlerts.compare(old: old, new: value)
@@ -352,6 +390,19 @@ final class AgentStore: ObservableObject {
             }
             throw error
         }
+    }
+
+    // The active route always wins. A verified computer can introduce a VPN
+    // address while both devices are still on Wi-Fi, never a new identity.
+    nonisolated static func routes(via api: AgentAPI, advertised: [String]?, saved: [String]) -> [String] {
+        var urls = [api.baseURL]
+        for candidate in (advertised ?? []) + saved {
+            if urls.count == 12 { break }
+            guard let route = try? AgentAPI(baseURL: candidate, fingerprint: api.fingerprint),
+                  !urls.contains(route.baseURL) else { continue }
+            urls.append(route.baseURL)
+        }
+        return urls
     }
 
     nonisolated static func decodeSnapshot(_ data: Data, expectedID: String) throws -> Snapshot {

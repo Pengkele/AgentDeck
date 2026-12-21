@@ -21,19 +21,23 @@ final class BonjourLookup: NSObject, NetServiceDelegate {
         return result
     }
 
-    func netServiceDidResolveAddress(_ sender: NetService) {
+    nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
         guard let host = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
               host.lowercased().hasSuffix(".local"), (1...65535).contains(sender.port)
-        else { finish(nil); return }
-        finish("https://\(host):\(sender.port)")
+        else { complete(nil); return }
+        complete("https://\(host):\(sender.port)")
     }
 
-    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
-        finish(nil)
+    nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        complete(nil)
     }
 
-    func netServiceDidStop(_ sender: NetService) {
-        finish(nil)
+    nonisolated func netServiceDidStop(_ sender: NetService) {
+        complete(nil)
+    }
+
+    private nonisolated func complete(_ url: String?) {
+        Task { @MainActor in self.finish(url) }
     }
 
     private func finish(_ url: String?) {

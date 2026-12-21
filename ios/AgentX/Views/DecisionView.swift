@@ -180,6 +180,7 @@ private struct RevisionView: View {
                     TextField("希望下一轮如何修改？", text: $note, axis: .vertical)
                         .lineLimit(5...14)
                         .focused($focused)
+                        .disabled(busy)
                 } footer: {
                     HStack(alignment: .top) {
                         Text("负责人会重新提交方案供你审批。")

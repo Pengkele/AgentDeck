@@ -5,6 +5,7 @@ import Vision
 import VisionKit
 
 struct WelcomeView: View {
+    @EnvironmentObject private var store: AgentStore
     let connect: () -> Void
 
     var body: some View {
@@ -28,7 +29,7 @@ struct WelcomeView: View {
                 .background(MagneticField())
                 .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
 
-                Text("在电脑上启动 AgentX 服务，扫描配对码，项目会自动同步到手机。")
+                Text(store.lastError ?? "在电脑上启动 AgentX 服务，扫描配对码，项目会自动同步到手机。")
                     .font(.body)
                     .foregroundStyle(AXPalette.muted)
                     .multilineTextAlignment(.center)
@@ -51,6 +52,7 @@ struct PairingView: View {
     @EnvironmentObject private var store: AgentStore
     @Environment(\.dismiss) private var dismiss
     @State private var scanning = false
+    @State private var cameraChecked = false
     @State private var busy = false
     @State private var error: String?
     @State private var photo: PhotosPickerItem?
@@ -64,6 +66,8 @@ struct PairingView: View {
                     if busy {
                         ProgressView("正在配对")
                             .frame(maxWidth: .infinity, minHeight: 240)
+                    } else if !cameraChecked && !manual {
+                        ProgressView().frame(maxWidth: .infinity, minHeight: 240)
                     } else if scanning && !manual && error == nil {
                         QRScanner(onCode: submit, onUnavailable: { scanning = false })
                             .aspectRatio(1, contentMode: .fit)
@@ -114,6 +118,7 @@ struct PairingView: View {
                 }
             }
             .task {
+                defer { cameraChecked = true }
                 guard DataScannerViewController.isSupported else { return }
                 let allowed = await AVCaptureDevice.requestAccess(for: .video)
                 scanning = allowed && DataScannerViewController.isAvailable

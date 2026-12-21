@@ -82,7 +82,7 @@ struct Usage: Codable, Hashable, Identifiable, Sendable {
     var cost: Double?
     var detail: String
 
-    var id: String { harness + "/" + label }
+    var id: String { harness + "/" + label + "/" + detail }
 }
 
 struct PairedDevice: Codable, Hashable, Identifiable, Sendable {

@@ -105,6 +105,11 @@ private struct TeamEditor: View {
                 ConnectionNote()
                     .listRowInsets(EdgeInsets())
             }
+            if !state.harnesses.contains(where: \.canRun) {
+                Text("这台电脑暂时没有可用的工具，请在设备页查看状态。")
+                    .font(.callout)
+                    .foregroundStyle(AXPalette.caution)
+            }
             if !busy && project.config != original {
                 Section {
                     Button("重新加载配置") {

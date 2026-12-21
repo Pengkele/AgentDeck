@@ -32,7 +32,7 @@ struct WidgetSnapshot: Codable, Hashable, Sendable {
     }
 
     func save() {
-        guard let url, let data = try? JSONEncoder().encode(self) else { return }
+        guard let url = Self.url, let data = try? JSONEncoder().encode(self) else { return }
         try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 

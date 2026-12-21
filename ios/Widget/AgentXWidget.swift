@@ -4,6 +4,22 @@ import WidgetKit
 private struct DashboardEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetSnapshot?
+
+    // Show one row per tool. For multiple quota windows prefer the one
+    // closest to exhaustion, leaving room for the other tools and API costs.
+    var rows: [WidgetUsage] {
+        var result: [WidgetUsage] = []
+        for item in snapshot?.usage ?? [] {
+            if let index = result.firstIndex(where: { $0.name == item.name }) {
+                if let fraction = item.remaining, fraction < (result[index].remaining ?? 2) {
+                    result[index] = item
+                }
+            } else {
+                result.append(item)
+            }
+        }
+        return result
+    }
 }
 
 private struct DashboardProvider: TimelineProvider {
@@ -55,7 +71,7 @@ private struct Dashboard: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("待决定 \(data.decisions) · 执行中 \(data.running)")
                             .font(.headline).widgetAccentable()
-                        if let item = data.usage.first {
+                        if let item = entry.rows.first {
                             Text("\(item.name)  \(item.detail)").font(.caption)
                         }
                         timestamp(data.updatedAt)
@@ -117,7 +133,7 @@ private struct Dashboard: View {
                     counter(data.running, "执行中")
                 }
                 Spacer(minLength: 0)
-                readings(data, limit: 1)
+                readings(limit: 1)
             } else {
                 HStack(spacing: 14) {
                     Link(destination: inbox) {
@@ -125,7 +141,7 @@ private struct Dashboard: View {
                     }
                     Link(destination: projects) { counter(data.running, "执行中") }
                     Divider().frame(height: 56)
-                    Link(destination: usage) { readings(data, limit: 3) }
+                    Link(destination: usage) { readings(limit: 3) }
                 }
                 Spacer(minLength: 0)
             }
@@ -143,12 +159,12 @@ private struct Dashboard: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func readings(_ data: WidgetSnapshot, limit: Int) -> some View {
+    private func readings(limit: Int) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if data.usage.isEmpty {
+            if entry.rows.isEmpty {
                 Text("暂无用量数据").font(.caption).foregroundStyle(.secondary)
             }
-            ForEach(data.usage.prefix(limit)) { item in
+            ForEach(entry.rows.prefix(limit)) { item in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 3) {
                         Text(item.name).font(.caption2.weight(.medium))

@@ -61,6 +61,16 @@ final class AgentXTests: XCTestCase {
         XCTAssertNil(state.usage.first?.cost)
     }
 
+    func testReconnectLearnsPrivateNetworkAddressAndKeepsFallback() throws {
+        let current = try AgentAPI(baseURL: "https://192.168.0.3:47261", fingerprint: pin)
+        let routes = AgentStore.routes(
+            via: current,
+            advertised: ["https://100.98.0.4:47261/", "https://example.com", "http://10.1.1.2"],
+            saved: ["https://192.168.0.3:47261/", "https://home.local:47261"]
+        )
+        XCTAssertEqual(routes, [current.baseURL, "https://100.98.0.4:47261", "https://home.local:47261"])
+    }
+
     func testMajorVersionMismatchExposesOnlyServiceHeader() throws {
         let json = """
         {"deviceId":"d","name":"Workstation","version":"3.0.0","protocolVersion":2,

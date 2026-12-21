@@ -116,9 +116,8 @@ private struct NotificationPreference: View {
             .onChange(of: enabled) { _, value in
                 if value {
                     Task {
-                        let center = UNUserNotificationCenter.current()
-                        _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
-                        let settings = await center.notificationSettings()
+                        await AgentAlerts.askPermission()
+                        let settings = await UNUserNotificationCenter.current().notificationSettings()
                         denied = settings.authorizationStatus == .denied
                     }
                 }
@@ -197,7 +196,9 @@ private struct DeviceView: View {
             Button(localOnly ? "从 iPhone 移除" : "解除配对", role: .destructive) { remove() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text(localOnly ? "此操作只删除本机记录，电脑上的授权仍然有效。" : "授权将被撤销。再次连接需要重新扫码。")
+            Text(localOnly
+                 ? "只删除手机记录，电脑上的授权仍然有效。"
+                 : "授权将被撤销。已批准的工作和定时调研会继续。再次连接需要重新扫码。")
         }
         .axError($error)
     }

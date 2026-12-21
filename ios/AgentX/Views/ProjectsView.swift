@@ -179,6 +179,7 @@ private struct NewTaskView: View {
                     TextField("希望这个项目实现什么？", text: $goal, axis: .vertical)
                         .lineLimit(6...20)
                         .focused($focused)
+                        .disabled(busy)
                 } header: {
                     Text(project.name).textCase(nil)
                 } footer: {

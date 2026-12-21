@@ -40,6 +40,12 @@ private struct DeviceTabs: View {
         store.snapshot?.tasks.filter(\.needsAction).count ?? 0
     }
 
+    private var otherActions: Int {
+        store.snapshots.values
+            .filter { $0.deviceId != store.selectedID }
+            .reduce(0) { count, state in count + state.tasks.filter(\.needsAction).count }
+    }
+
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack(path: $inboxPath) {
@@ -67,6 +73,7 @@ private struct DeviceTabs: View {
                 DevicesView { pairing = true }
             }
             .tabItem { Label("设备", systemImage: "desktopcomputer") }
+            .badge(otherActions)
             .tag(AXTab.devices)
         }
         .onChange(of: store.notificationRoute, initial: true) { _, route in
@@ -123,7 +130,10 @@ struct DeviceMenu: View {
                 Button {
                     store.select(device.id)
                 } label: {
-                    let title = store.snapshots[device.id]?.name ?? device.name
+                    let state = store.snapshots[device.id]
+                    let name = state?.name ?? device.name
+                    let count = state?.tasks.filter(\.needsAction).count ?? 0
+                    let title = count > 0 ? "\(name) · \(count) 项待办" : name
                     Label(title, systemImage: device.id == store.selectedID ? "checkmark" : "desktopcomputer")
                 }
             }
@@ -166,7 +176,7 @@ struct ConnectionNote: View {
                 } else {
                     Image(systemName: store.isOnline ? "lock" : "wifi.slash")
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(store.isOnline ? "当前仅可查看" : "设备离线")
+                        Text(store.isOnline ? (store.lastError ?? "当前仅可查看") : "设备离线")
                             .fontWeight(.semibold)
                         if let date = store.lastUpdated {
                             Text("上次同步 \(date.formatted(date: .abbreviated, time: .shortened))")
