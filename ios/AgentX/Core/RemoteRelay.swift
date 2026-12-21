@@ -9,12 +9,23 @@ struct RelayBoxes: Sendable {
     private let responseKey: SymmetricKey
     let route: String
 
-    init(deviceID: UUID, token: String) {
-        let seed = SHA256.hash(data: Data((Self.prefix + "seed/" + token).utf8))
+    init(deviceID: UUID, token: String, roamingAccess: String? = nil) {
+        // Version 2 changes only the seed. The rest of the mailbox protocol,
+        // including the directional labels and AAD, stays on version 1.
+        let seed: SymmetricKey
+        if let roamingAccess {
+            seed = HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: SHA256.hash(data: Data(token.utf8))),
+                salt: Data(roamingAccess.utf8), info: Data("AgentX/relay/v2/roaming".utf8),
+                outputByteCount: 32
+            )
+        } else {
+            seed = SymmetricKey(data: SHA256.hash(data: Data((Self.prefix + "seed/" + token).utf8)))
+        }
         let salt = Data(deviceID.uuidString.lowercased().utf8)
         func key(_ label: String) -> SymmetricKey {
             HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: SymmetricKey(data: seed), salt: salt,
+                inputKeyMaterial: seed, salt: salt,
                 info: Data((Self.prefix + label).utf8), outputByteCount: 32
             )
         }
@@ -60,7 +71,10 @@ private final class RelayDelegate: NSObject, URLSessionTaskDelegate, Sendable {
 }
 
 struct RemoteRelay: Sendable {
+    typealias Transport = @Sendable (URLRequest) async throws -> (Int, Data)
+
     private static let site = URL(string: "https://agentx-bridge-7f9cb3.nutmeg-poppy-5938.chatgpt.site")!
+    static var siteHost: String { site.host ?? "" }
     private static let maxRequest = 5 * 1_024 * 1_024
     private let token: String
     private let access: String
@@ -79,13 +93,14 @@ struct RemoteRelay: Sendable {
         let body: Data
     }
 
-    init(deviceID: String, token: String, access: String) throws {
+    init(deviceID: String, token: String, access: String, version: Int = 1) throws {
+        guard version == 1 || version == 2 else { throw AgentError.incompatible }
         guard let uuid = UUID(uuidString: deviceID),
               Self.validCredential(access), Self.validCredential(token), access != token
         else { throw AgentError.credentials }
         self.access = access
         self.token = token
-        boxes = RelayBoxes(deviceID: uuid, token: token)
+        boxes = RelayBoxes(deviceID: uuid, token: token, roamingAccess: version == 2 ? access : nil)
     }
 
     private static func validCredential(_ value: String) -> Bool {
@@ -100,6 +115,7 @@ struct RemoteRelay: Sendable {
         // Unlike local, pinned connections, this uses the system proxy policy.
         config.allowsCellularAccess = true
         config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         config.urlCredentialStorage = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -108,6 +124,102 @@ struct RemoteRelay: Sendable {
         config.timeoutIntervalForRequest = 12
         config.timeoutIntervalForResource = 18
         return config
+    }
+
+    private static func siteRequest(_ path: String, access: String?, body: Data? = nil) throws -> URLRequest {
+        var request = URLRequest(url: site.appending(path: path), cachePolicy: .reloadIgnoringLocalCacheData)
+        request.allowsCellularAccess = true
+        request.allowsExpensiveNetworkAccess = true
+        request.allowsConstrainedNetworkAccess = true
+        request.httpShouldHandleCookies = false
+        if let access {
+            guard validCredential(access) else { throw AgentError.relayAuthorization }
+            request.setValue("Bearer " + access, forHTTPHeaderField: "OAI-Sites-Authorization")
+        }
+        if let body {
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+        }
+        return request
+    }
+
+    private static func transport(_ session: URLSession) -> Transport {
+        { request in
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw AgentError.network(.relayContent) }
+            guard http.url == request.url else { throw AgentError.network(.relayRedirect) }
+            return (http.statusCode, data)
+        }
+    }
+
+    // A network switch may break a lookup. Never resend an envelope, even
+    // when an acknowledgement is lost. A result lookup uses the original ID.
+    private static func siteResponse(
+        _ request: URLRequest, post: Transport
+    ) async throws -> Data {
+        let lookup = request.url?.path == "/v1/result"
+        let probe = request.url?.path == "/health"
+        let anonymous = request.value(forHTTPHeaderField: "OAI-Sites-Authorization") == nil
+        var mayRetry = probe || lookup
+        while true {
+            try Task.checkCancellation()
+            do {
+                let (status, data) = try await post(request)
+                try Task.checkCancellation()
+                switch status {
+                case 200 where data.isEmpty: throw AgentError.network(.relayContent)
+                case 200: return data
+                case 300...399: throw AgentError.network(.relayRedirect)
+                case 401, 403:
+                    // An anonymous health check reaches the private gateway
+                    // without transmitting a device ID or either credential.
+                    if probe && anonymous { return Data() }
+                    throw AgentError.relayAuthorization
+                case 407: throw AgentError.network(.relayProxy)
+                case 408, 504: throw AgentError.network(.relayTimeout)
+                case 410 where lookup: throw AgentError.relayNoReply
+                case 413: throw AgentError.message("远程数据过大，请在同一网络下同步。")
+                case 429, 500...599: throw AgentError.network(.relayBusy)
+                default: throw AgentError.network(.relayContent)
+                }
+            } catch let error as URLError {
+                try Task.checkCancellation()
+                let reason = AgentError.transport(error, relay: true)
+                switch reason {
+                case .network(.interrupted), .network(.disconnected), .network(.relayUnreachable):
+                    guard mayRetry else { throw reason }
+                    mayRetry = false
+                    try await Task.sleep(for: .milliseconds(400))
+                default: throw reason
+                }
+            }
+        }
+    }
+
+    static func checkNetwork() async throws {
+        try await checkSite(access: nil)
+    }
+
+    static func checkAccess(_ access: String) async throws {
+        try await checkSite(access: access)
+    }
+
+    private static func checkSite(access: String?) async throws {
+        let session = URLSession(configuration: configuration(), delegate: RelayDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        try await probe(access: access, post: transport(session))
+    }
+
+    static func probe(access: String?, post: Transport) async throws {
+        struct Health: Decodable { let service: String; let version: Int }
+        let request = try siteRequest("health", access: access)
+        let data = try await siteResponse(request, post: post)
+        if access == nil && data.isEmpty { return }
+        guard let health = try? JSONDecoder().decode(Health.self, from: data),
+              health.service == "AgentX", health.version == 1 else {
+            throw AgentError.network(.relayContent)
+        }
     }
 
     static func permits(_ path: String, method: String) -> Bool {
@@ -136,44 +248,19 @@ struct RemoteRelay: Sendable {
     func request(_ path: String, method: String = "GET", body: Data? = nil) async throws -> Data {
         let session = URLSession(configuration: Self.configuration(), delegate: RelayDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let budget = AgentAPI.timeout(for: path, method: method) + 18
-        return try await withThrowingTaskGroup(of: Data.self) { group in
-            group.addTask {
-                try await exchange(path, method: method, body: body, id: UUID().uuidString.lowercased()) { req in
-                    do {
-                        let (data, response) = try await session.data(for: req)
-                        guard let http = response as? HTTPURLResponse, http.url == req.url else {
-                            throw AgentError.invalidResponse
-                        }
-                        return (http.statusCode, data)
-                    } catch let error as URLError {
-                        try Task.checkCancellation()
-                        switch error.code {
-                        case .serverCertificateUntrusted, .serverCertificateHasBadDate,
-                             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
-                             .secureConnectionFailed: throw AgentError.identity
-                        default: throw AgentError.offline
-                        }
-                    }
-                }
-            }
-            group.addTask {
-                try await Task.sleep(for: .seconds(budget))
-                throw AgentError.offline
-            }
-            defer { group.cancelAll() }
-            guard let data = try await group.next() else { throw AgentError.offline }
-            return data
-        }
+        return try await exchange(path, method: method, body: body, id: UUID().uuidString.lowercased(),
+                                  post: Self.transport(session))
     }
 
     // A single send, including on a timeout or lost acknowledgement. Only
     // result lookups may repeat, always carrying the same message ID.
     func exchange(
         _ path: String, method: String, body: Data?, id: String,
-        post: @Sendable (URLRequest) async throws -> (Int, Data)
+        timeout: Duration? = nil, post: @escaping Transport
     ) async throws -> Data {
         try Task.checkCancellation()
+        let budget = timeout ?? .seconds(AgentAPI.timeout(for: path, method: method) + 18)
+        let deadline = ContinuousClock().now.advanced(by: budget)
         guard Self.permits(path, method: method) else { throw AgentError.invalidResponse }
         guard (body?.count ?? 0) <= Self.maxRequest else {
             throw AgentError.message("请求过大，请缩短内容后再试。")
@@ -187,40 +274,38 @@ struct RemoteRelay: Sendable {
             throw AgentError.message("请求过大，请缩短内容后再试。")
         }
 
-        func submit(_ box: String?) async throws -> Data {
-            let url = Self.site.appending(path: box == nil ? "v1/result" : "v1/send")
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.allowsCellularAccess = true
-            req.httpShouldHandleCookies = false
-            req.setValue("Bearer " + access, forHTTPHeaderField: "OAI-Sites-Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            var envelope = ["route": boxes.route, "id": id]
-            envelope["box"] = box
-            req.httpBody = try encoder.encode(envelope)
-            try Task.checkCancellation()
-            let (status, data) = try await post(req)
-            switch status {
-            case 200: return data
-            case 401, 403: throw AgentError.message("远程连接授权失效，请在同一网络下重新开启。")
-            case 408, 410, 429, 500...599: throw AgentError.offline
-            case 413: throw AgentError.message("远程数据过大，请在同一网络下同步。")
-            default: throw AgentError.invalidResponse
+        let send = try Self.siteRequest("v1/send", access: access,
+                                        body: encoder.encode(["route": boxes.route, "id": id, "box": box]))
+        let ack = try await Self.siteResponse(send, post: post)
+        guard (try? JSONDecoder().decode([String: Bool].self, from: ack))?["ok"] == true else {
+            throw AgentError.network(.relayContent)
+        }
+        let lookup = try Self.siteRequest("v1/result", access: access,
+                                          body: encoder.encode(["route": boxes.route, "id": id]))
+        // Only the gateway acknowledged delivery. Report an unanswered
+        // message separately from an unreachable gateway or invalid access.
+        return try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask { try await poll(lookup, id: id, post: post) }
+            group.addTask {
+                try await Task.sleep(until: deadline, clock: .continuous)
+                throw AgentError.relayNoReply
             }
+            defer { group.cancelAll() }
+            guard let data = try await group.next() else { throw AgentError.relayNoReply }
+            return data
         }
-        let ack = try await submit(box)
+    }
+
+    private func poll(_ request: URLRequest, id: String, post: Transport) async throws -> Data {
         let decoder = JSONDecoder()
-        guard (try? decoder.decode([String: Bool].self, from: ack))?["ok"] == true else {
-            throw AgentError.invalidResponse
-        }
         while true {
             try await Task.sleep(for: .milliseconds(Int.random(in: 650...1_000)))
-            let data = try await submit(nil)
+            let data = try await Self.siteResponse(request, post: post)
             guard data.count <= 12 * 1_024 * 1_024 + 256,
                   let result = try? decoder.decode([String: String].self, from: data)
-            else { throw AgentError.invalidResponse }
+            else { throw AgentError.network(.relayContent) }
             if result.isEmpty { continue }
-            guard let encoded = result["box"] else { throw AgentError.invalidResponse }
+            guard let encoded = result["box"] else { throw AgentError.network(.relayContent) }
             let message = try boxes.open(encoded, id: id)
             guard let answer = try? decoder.decode(Answer.self, from: message),
                   (200...599).contains(answer.status) else { throw AgentError.invalidResponse }

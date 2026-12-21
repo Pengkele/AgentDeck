@@ -6,14 +6,17 @@ import XCTest
 /// Scripted peer. Tests never contact the real relay or use a real credential.
 private actor RelayPeer {
     private var replies: [(Int, Data)]
+    private let failures: [Int: URLError.Code]
     private(set) var requests: [URLRequest] = []
 
-    init(_ replies: [(Int, String)]) {
+    init(_ replies: [(Int, String)], failures: [Int: URLError.Code] = [:]) {
         self.replies = replies.map { ($0.0, Data($0.1.utf8)) }
+        self.failures = failures
     }
 
     func post(_ request: URLRequest) throws -> (Int, Data) {
         requests.append(request)
+        if let code = failures[requests.count] { throw URLError(code) }
         guard !replies.isEmpty else { throw AgentError.invalidResponse }
         return replies.removeFirst()
     }
@@ -44,16 +47,169 @@ final class RemoteRelayTests: XCTestCase {
         XCTAssertNotEqual(try boxes.seal(message, id: id), try boxes.seal(message, id: id))
     }
 
+    func testRoamingV2UsesWindowsSeedAndPreservesV1Labels() async throws {
+        let device = "b969b1d8-4c59-4773-808b-e55e422ea7a7"
+        let uuid = try XCTUnwrap(UUID(uuidString: device))
+        let dummy = String(repeating: "T", count: 43)
+        let site = String(repeating: "A", count: 43)
+        let boxes = RelayBoxes(deviceID: uuid, token: dummy, roamingAccess: site)
+        let expected = "6afc024a98bf9b9014ed7c815e4bfc410959021d6fa73737f44821140eea54c3"
+        XCTAssertEqual(boxes.route, expected)
+        let other = RelayBoxes(deviceID: uuid, token: dummy, roamingAccess: access)
+        XCTAssertNotEqual(boxes.route, other.route)
+        let nonce = try AES.GCM.Nonce(data: Data((0..<12).map { UInt8($0) }))
+        let message = Data("hello".utf8)
+        XCTAssertEqual(try boxes.seal(message, id: id, nonce: nonce),
+                       "AAECAwQFBgcICQoLXsBvByx5VUHfZ/h9ZyGMRnFmTQID")
+        let response = "AAECAwQFBgcICQoLBcF1imk2xe6LpGOyTBbOCKujYlAA"
+        XCTAssertEqual(try boxes.open(response, id: id), message)
+        XCTAssertThrowsError(try other.open(response, id: id))
+        XCTAssertThrowsError(try RelayBoxes(deviceID: uuid, token: dummy).open(response, id: id))
+        XCTAssertThrowsError(try RemoteRelay(deviceID: device, token: dummy, access: site, version: 3))
+
+        let relay = try RemoteRelay(deviceID: device, token: dummy, access: site, version: 2)
+        let peer = RelayPeer([
+            (200, #"{"ok":true}"#),
+            (200, #"{"box":"DA0ODxAREhMUFRYXsijOGb4fQJzJopsATajjl559ityh08mX0i65M9+bs1El7w9viUzrI8CRvXCTzzQP3H4AVR4ddgY="}"#)
+        ])
+        let value = try await relay.exchange("/v1/state", method: "GET", body: nil, id: id) {
+            try await peer.post($0)
+        }
+        XCTAssertEqual(value, Data(#"{"ok":true}"#.utf8))
+        let requests = await peer.requests
+        let sent = try XCTUnwrap(requests.first?.httpBody)
+        let envelope = try JSONDecoder().decode([String: String].self, from: sent)
+        XCTAssertEqual(envelope["route"], expected)
+    }
+
     func testSystemProxyAndCellularConfiguration() {
         let config = RemoteRelay.configuration()
         XCTAssertTrue(config.allowsCellularAccess)
         XCTAssertTrue(config.allowsExpensiveNetworkAccess)
+        XCTAssertTrue(config.allowsConstrainedNetworkAccess)
+        let direct = AgentAPI.directConfiguration(timeout: 3)
+        XCTAssertTrue(direct.allowsCellularAccess)
+        XCTAssertTrue(direct.allowsExpensiveNetworkAccess)
+        XCTAssertTrue(direct.allowsConstrainedNetworkAccess)
         XCTAssertEqual(NSDictionary(dictionary: config.connectionProxyDictionary ?? [:]),
                        NSDictionary(dictionary: URLSessionConfiguration.ephemeral.connectionProxyDictionary ?? [:]))
         XCTAssertNil(config.httpCookieStorage)
         XCTAssertFalse(config.httpShouldSetCookies)
         XCTAssertNil(config.urlCache)
         XCTAssertNil(config.urlCredentialStorage)
+    }
+
+    func testTransportFailuresAreActionableWithoutExposingURLs() {
+        let cases: [(URLError.Code, URLError.NetworkUnavailableReason?, NetworkIssue)] = [
+            (.notConnectedToInternet, .cellular, .cellularDenied),
+            (.notConnectedToInternet, .constrained, .limitedData),
+            (.notConnectedToInternet, .expensive, .limitedData),
+            (.notConnectedToInternet, nil, .disconnected),
+            (.dataNotAllowed, nil, .cellularDenied),
+            (.cannotFindHost, nil, .relayDNS),
+            (.dnsLookupFailed, nil, .relayDNS),
+            (.cannotConnectToHost, nil, .relayUnreachable),
+            (.networkConnectionLost, nil, .interrupted),
+            (.serverCertificateUntrusted, nil, .relayTLS),
+            (.secureConnectionFailed, nil, .relayTLS),
+            (.userAuthenticationRequired, nil, .relayProxy),
+            (.timedOut, nil, .relayTimeout)
+        ]
+        for (code, reason, expected) in cases {
+            let error = AgentError.transport(code, reason: reason, relay: true)
+            XCTAssertEqual(error.localizedDescription, expected.rawValue)
+            XCTAssertFalse(error.isRelayAuthorizationError)
+        }
+        let tls = URLError(.serverCertificateUntrusted, userInfo: [NSLocalizedDescriptionKey: token])
+        XCTAssertEqual(AgentError.transport(tls, relay: true).localizedDescription, NetworkIssue.relayTLS.rawValue)
+        guard case .identity = AgentError.transport(tls, relay: false) else {
+            return XCTFail("Local TLS pin mismatch was misclassified")
+        }
+        XCTAssertFalse(AgentError.rejected(401, "").isRelayAuthorizationError)
+    }
+
+    func testReachabilityAndAuthorizationAreSeparateFromComputerSync() async throws {
+        let peer = RelayPeer([(401, "private"), (200, #"{"service":"AgentX","version":1}"#)])
+        try await RemoteRelay.probe(access: nil) { try await peer.post($0) }
+        try await RemoteRelay.probe(access: access) { try await peer.post($0) }
+        let requests = await peer.requests
+        XCTAssertEqual(requests.count, 2)
+        for (index, request) in requests.enumerated() {
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/health")
+            XCTAssertNil(request.url?.query)
+            XCTAssertNil(request.httpBody)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertEqual(request.value(forHTTPHeaderField: "OAI-Sites-Authorization"),
+                           index == 0 ? nil : "Bearer " + access)
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            XCTAssertTrue(request.allowsCellularAccess)
+            XCTAssertTrue(request.allowsExpensiveNetworkAccess)
+            XCTAssertTrue(request.allowsConstrainedNetworkAccess)
+        }
+    }
+
+    func testSiteDenialRedirectProxyAndUnexpectedContentAreDistinct() async throws {
+        for status in [401, 403] {
+            let peer = RelayPeer([(status, "untrusted site text")])
+            do {
+                try await RemoteRelay.probe(access: access) { try await peer.post($0) }
+                XCTFail("The site rejected this credential")
+            } catch let failure as AgentError {
+                XCTAssertTrue(failure.isRelayAuthorizationError)
+                XCTAssertFalse(failure.localizedDescription.contains("untrusted"))
+            }
+        }
+        let cases: [(Int, NetworkIssue)] = [
+            (200, .relayContent), (307, .relayRedirect), (407, .relayProxy),
+            (408, .relayTimeout), (429, .relayBusy), (503, .relayBusy)
+        ]
+        for (status, expected) in cases {
+            let peer = RelayPeer([(status, "<html>network sign in</html>")])
+            do {
+                try await RemoteRelay.probe(access: access) { try await peer.post($0) }
+                XCTFail("Unexpected gateway response was accepted")
+            } catch AgentError.network(let issue) {
+                XCTAssertEqual(issue, expected)
+            }
+            let count = await peer.requests.count
+            XCTAssertEqual(count, 1)
+        }
+    }
+
+    func testUnansweredMessageDiffersFromLostAcknowledgementAndNeverResends() async throws {
+        let relay = try RemoteRelay(deviceID: deviceID, token: token, access: access)
+        let path = "/v1/tasks/\(id)/decision"
+        let sent = RelayPeer([(200, #"{"ok":true}"#)])
+        do {
+            _ = try await relay.exchange(path, method: "POST", body: nil, id: id,
+                                         timeout: .milliseconds(25)) { try await sent.post($0) }
+            XCTFail("No answer was delivered")
+        } catch AgentError.relayNoReply {}
+        let lost = RelayPeer([], failures: [1: .networkConnectionLost])
+        do {
+            _ = try await relay.exchange(path, method: "POST", body: nil, id: id) { try await lost.post($0) }
+            XCTFail("No acknowledgement was delivered")
+        } catch AgentError.network(.interrupted) {}
+        for peer in [sent, lost] {
+            let requests = await peer.requests
+            XCTAssertEqual(requests.compactMap { $0.url?.path }, ["/v1/send"])
+        }
+    }
+
+    func testSwitchingNetworksRetriesOnlyTheSameResultLookup() async throws {
+        let relay = try RemoteRelay(deviceID: deviceID, token: token, access: access)
+        let peer = RelayPeer([
+            (200, #"{"ok":true}"#),
+            (200, #"{"box":"DA0ODxAREhMUFRYXRxnmXgL7zDwQ+DiohrBAzwf3LBdCcYhQ1BVYHsdClURZlmFL874RFakhFt/3XE1ydgNPkKtU0qo="}"#)
+        ], failures: [2: .networkConnectionLost])
+        let data = try await relay.exchange("/v1/refresh", method: "POST", body: nil, id: id) {
+            try await peer.post($0)
+        }
+        XCTAssertEqual(data, Data(#"{"ok":true}"#.utf8))
+        let requests = await peer.requests
+        XCTAssertEqual(requests.compactMap { $0.url?.path }, ["/v1/send", "/v1/result", "/v1/result"])
+        XCTAssertEqual(requests.last?.httpBody, requests.dropFirst().first?.httpBody)
     }
 
     func testInvalidCredentialsAndProvisioningAreRejected() {

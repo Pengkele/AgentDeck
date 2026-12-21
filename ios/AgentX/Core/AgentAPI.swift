@@ -2,16 +2,75 @@ import CryptoKit
 import Foundation
 import Security
 
+// Fixed descriptions only. Do not persist transport errors with URLs, proxy
+// names or response bodies to the device status panel.
+enum NetworkIssue: String, Sendable {
+    case cellularDenied = "蜂窝数据不可用。请在 iPhone 设置中允许 AgentX 使用蜂窝网络。"
+    case limitedData = "当前网络限制数据传输，请检查省流量模式或网络策略。"
+    case disconnected = "iPhone 暂时无法联网，请确认蜂窝网络或 VPN 已连接。"
+    case localRoute = "无法直连电脑，请检查本地网络权限、Wi-Fi 或私网 VPN。"
+    case relayDNS = "无法解析中继域名，请检查 DNS 或 VPN 分流设置。"
+    case relayProxy = "代理要求身份验证，请检查 iPhone 的代理设置。"
+    case relayTLS = "无法验证中继站点的安全连接，请检查系统时间和 VPN 证书策略。"
+    case relayRedirect = "中继连接遇到重定向，已停止。请检查网络登录或代理设置。"
+    case relayTimeout = "连接中继站点超时，请检查蜂窝网络或 VPN。"
+    case relayUnreachable = "无法连接中继站点，请检查代理或 VPN 是否允许访问。"
+    case interrupted = "网络连接已中断，请等待网络恢复后重新同步。"
+    case relayBusy = "中继站点暂时不可用，请稍后重新同步。"
+    case relayContent = "中继站点返回了意外内容，请检查网络登录或代理设置。"
+}
+
 enum AgentError: LocalizedError {
     case invalidCode, identity, offline, incompatible, noDevice, credentials, stale, invalidResponse
+    case network(NetworkIssue), relayAuthorization, relayNoReply
     case rejected(Int, String)
     case message(String)
+
+    var isRelayAuthorizationError: Bool {
+        if case .relayAuthorization = self { return true }
+        return false
+    }
+
+    static func transport(_ error: URLError, relay: Bool) -> AgentError {
+        transport(error.code, reason: error.networkUnavailableReason, relay: relay)
+    }
+
+    static func transport(
+        _ code: URLError.Code, reason: URLError.NetworkUnavailableReason?, relay: Bool
+    ) -> AgentError {
+        switch reason {
+        case .cellular: return .network(.cellularDenied)
+        case .constrained, .expensive: return .network(.limitedData)
+        default: break
+        }
+        switch code {
+        case .dataNotAllowed, .internationalRoamingOff: return .network(.cellularDenied)
+        case .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+             .secureConnectionFailed, .clientCertificateRejected, .clientCertificateRequired,
+             .appTransportSecurityRequiresSecureConnection:
+            return relay ? .network(.relayTLS) : .identity
+        case .userCancelledAuthentication, .userAuthenticationRequired:
+            return relay ? .network(.relayProxy) : .identity
+        case .cancelled:
+            // DeviceTrust cancels a local TLS challenge on a pin mismatch.
+            return relay ? .network(.interrupted) : .identity
+        case .networkConnectionLost: return .network(.interrupted)
+        case .cannotFindHost, .dnsLookupFailed: return .network(relay ? .relayDNS : .localRoute)
+        case .notConnectedToInternet: return .network(relay ? .disconnected : .localRoute)
+        case .timedOut: return .network(relay ? .relayTimeout : .localRoute)
+        default: return .network(relay ? .relayUnreachable : .localRoute)
+        }
+    }
 
     var errorDescription: String? {
         switch self {
         case .invalidCode: return "请扫描 Windows 服务显示的配对码。"
         case .identity: return "电脑身份验证失败，请核对配对码。"
         case .offline: return "暂时无法连接电脑，请检查网络和 Windows 服务。"
+        case .network(let issue): return issue.rawValue
+        case .relayAuthorization: return "中继授权未通过，请扫描电脑上的外网码或在直连时修复。"
+        case .relayNoReply: return "中继已收到请求，电脑未及时回复。请检查电脑是否在线及两端时间。"
         case .incompatible: return "服务协议版本不兼容，请更新 AgentX。"
         case .noDevice: return "请先连接电脑。"
         case .credentials: return "无法访问设备凭据，请解锁 iPhone 后再试。"
@@ -151,6 +210,10 @@ struct AgentAPI: Sendable {
     // this configuration for a relay: its HTTPS session uses system proxies.
     static func directConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
+        // A private overlay VPN can use a metered cellular interface.
+        configuration.allowsCellularAccess = true
+        configuration.allowsExpensiveNetworkAccess = true
+        configuration.allowsConstrainedNetworkAccess = true
         configuration.connectionProxyDictionary = [
             "HTTPEnable": false, "HTTPSEnable": false, "SOCKSEnable": false,
             "ProxyAutoConfigEnable": false, "ProxyAutoDiscoveryEnable": false
@@ -184,6 +247,9 @@ struct AgentAPI: Sendable {
         defer { session.finishTasksAndInvalidate() }
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
+        request.allowsCellularAccess = true
+        request.allowsExpensiveNetworkAccess = true
+        request.allowsConstrainedNetworkAccess = true
         request.httpMethod = method
         request.httpBody = body
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
@@ -194,13 +260,7 @@ struct AgentAPI: Sendable {
             (data, response) = try await session.data(for: request)
         } catch let error as URLError {
             try Task.checkCancellation()
-            switch error.code {
-            case .cancelled, .serverCertificateUntrusted, .serverCertificateHasBadDate,
-                 .serverCertificateHasUnknownRoot, .userCancelledAuthentication,
-                 .secureConnectionFailed, .serverCertificateNotYetValid:
-                throw AgentError.identity
-            default: throw AgentError.offline
-            }
+            throw AgentError.transport(error, relay: false)
         }
         guard let http = response as? HTTPURLResponse else { throw AgentError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
@@ -234,7 +294,7 @@ struct AgentAPI: Sendable {
         } catch let error as AgentError {
             try Task.checkCancellation()
             switch error {
-            case .offline, .identity: break
+            case .offline, .identity, .network: break
             default: throw error
             }
             var urls: Set<String> = multiRoute ? [] : Set(device.urls.dropFirst())
@@ -261,6 +321,7 @@ struct AgentAPI: Sendable {
                             return .success(api)
                         }
                     } catch AgentError.identity { return .failure(.identity) }
+                    catch AgentError.network(let issue) { return .failure(.network(issue)) }
                     catch { return .failure(.offline) }
                     return .failure(.invalidResponse)
                 }
@@ -272,6 +333,10 @@ struct AgentAPI: Sendable {
                     group.cancelAll()
                     return attempt
                 case .failure(.identity): failure = .identity
+                case .failure(.network(let issue)):
+                    if case .identity = failure { break }
+                    if case .network(.cellularDenied) = failure { break }
+                    failure = .network(issue)
                 default: break
                 }
             }

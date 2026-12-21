@@ -99,7 +99,7 @@ enum AgentXPreview {
             name: "Studio PC", version: legacy ? "2.0.0" : version, protocolVersion: 1,
             updatedAt: now, harnesses: tools, projects: projects, tasks: work, usage: usage,
             teamVersion: legacy ? nil : 2,
-            remote: legacy ? nil : RemoteState(enabled: false, status: "disabled", provisioned: true)
+            remote: legacy ? nil : RemoteState(enabled: true, status: "online", provisioned: true)
         )]
     }
 

@@ -8,10 +8,67 @@ struct DeviceCredential: Codable, Hashable, Sendable {
     // automatic mode with direct connections until a relay is configured.
     var relayAccess: String? = nil
     var mode: ConnectionMode? = nil
+    var relayOptOut: Bool? = nil
+    var relayVersion: Int? = nil
+
+    var hasRelay: Bool {
+        guard let access = relayAccess, access != token else { return false }
+        return DeviceConnection.validAccess(access)
+    }
+
+    enum Maintenance: Equatable { case provision, verify }
+
+    // A missing opt-out flag is an upgrade from a version that did not
+    // distinguish "never configured" from "owner explicitly disabled".
+    func maintenance(remote: RemoteState?, check: RelayCheck?, now: Date) -> Maintenance? {
+        guard (mode ?? .automatic) == .automatic, relayOptOut != true,
+              let remote, remote.autoDisabled != true else { return nil }
+        let wrongVersion = (remote.transportVersion ?? 1) != (relayVersion ?? 1)
+        if remote.provisioned == true &&
+            (!remote.enabled || !hasRelay || wrongVersion || check?.needsAccess == true) {
+            return .provision
+        }
+        guard remote.enabled, hasRelay else { return nil }
+        guard let check else { return .verify }
+        let age = now.timeIntervalSince(check.checkedAt)
+        return age < 0 || age >= (check.success ? 21_600 : 120) ? .verify : nil
+    }
+}
+
+struct RelayCheck: Codable, Hashable, Sendable {
+    let checkedAt: Date
+    let success: Bool
+    let message: String
+    var needsAccess: Bool = false
+
+    static func failure(_ error: Error, at date: Date = Date()) -> RelayCheck {
+        let issue = error as? AgentError ?? .offline
+        let message: String
+        switch issue {
+        case .network, .relayAuthorization, .relayNoReply, .identity, .credentials, .incompatible:
+            message = issue.localizedDescription
+        case .rejected(401, _): message = "电脑已撤销手机授权，请重新配对。"
+        default: message = "未能通过中继获取电脑状态，请稍后重新测试。"
+        }
+        return RelayCheck(checkedAt: date, success: false, message: message,
+                          needsAccess: issue.isRelayAuthorizationError)
+    }
 }
 
 enum DeviceStorage {
     static let selectionKey = "agentx.deviceID.v1"
+
+    // Only timestamps and fixed, sanitized status strings may leave Keychain.
+    static func relayCheck(_ id: String) -> RelayCheck? {
+        guard let data = UserDefaults.standard.data(forKey: "agentx.relayCheck.v1." + id) else { return nil }
+        return try? JSONDecoder().decode(RelayCheck.self, from: data)
+    }
+
+    static func saveCheck(_ check: RelayCheck?, for id: String) {
+        let key = "agentx.relayCheck.v1." + id
+        guard let check else { UserDefaults.standard.removeObject(forKey: key); return }
+        UserDefaults.standard.set(try? JSONEncoder().encode(check), forKey: key)
+    }
 
     private static func query(_ id: String? = nil) -> [String: Any] {
         var request: [String: Any] = [

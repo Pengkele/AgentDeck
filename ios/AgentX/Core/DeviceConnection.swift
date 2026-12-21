@@ -1,4 +1,30 @@
 import Foundation
+import Network
+
+/// A change of interface matters even when both paths report "satisfied".
+enum DeviceNetwork: Equatable, Sendable {
+    case unknown, disconnected, cellularDenied, cellular, privateTunnel, local
+
+    init(_ path: NWPath) {
+        if path.status == .unsatisfied {
+            self = path.unsatisfiedReason == .cellularDenied ? .cellularDenied : .disconnected
+        } else if path.usesInterfaceType(.other) {
+            self = .privateTunnel
+        } else if path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) {
+            self = .cellular
+        } else {
+            self = .local
+        }
+    }
+
+    var failure: AgentError? {
+        switch self {
+        case .disconnected: return .network(.disconnected)
+        case .cellularDenied: return .network(.cellularDenied)
+        default: return nil
+        }
+    }
+}
 
 /// A verified channel belongs to exactly one device. A route carries no
 /// bearer token, relay access code or transient encryption material.
@@ -16,12 +42,24 @@ enum DeviceConnection: Sendable {
     struct Reading: Sendable {
         let connection: DeviceConnection
         let snapshot: Snapshot
+        var relayIssue: AgentError? = nil
     }
 
     static func validAccess(_ value: String) -> Bool {
         value.utf8.count == 43 && value.utf8.allSatisfy {
             (48...57).contains($0) || (65...90).contains($0) ||
                 (97...122).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+
+    static let missingRelay = AgentError.message("这台电脑尚未开通外网。请扫描电脑的外网码，或直连电脑后开通。")
+
+    private static func hasOverlayAddress(_ entry: DeviceCredential) -> Bool {
+        entry.device.urls.contains { url in
+            guard let octets = URLComponents(string: url)?.host?.split(separator: "."),
+                  octets.count == 4, octets[0] == "100", let second = Int(octets[1])
+            else { return false }
+            return (64...127).contains(second)
         }
     }
 
@@ -41,8 +79,9 @@ enum DeviceConnection: Sendable {
         case .relay:
             guard path != "/v1/remote", path != "/v1/pair" || method == "DELETE",
                   let access = entry.relayAccess, Self.validAccess(access)
-            else { throw AgentError.message("请先在本地连接时设置中继。") }
-            let relay = try RemoteRelay(deviceID: entry.device.id, token: entry.token, access: access)
+            else { throw Self.missingRelay }
+            let relay = try RemoteRelay(deviceID: entry.device.id, token: entry.token,
+                                        access: access, version: entry.relayVersion ?? 1)
             return try await relay.request(path, method: method, body: body)
         }
     }
@@ -68,17 +107,47 @@ enum DeviceConnection: Sendable {
         return Reading(connection: channel, snapshot: value)
     }
 
-    static func sync(_ entry: DeviceCredential, active: ConnectionMode?) async throws -> Reading {
+    typealias Reader = @Sendable (DeviceCredential, ConnectionMode, Bool) async throws -> Reading
+
+    // Explicit test, independent of the current preference and LAN reachability.
+    static func verifiedRelay(_ entry: DeviceCredential, reader: Reader? = nil) async throws -> Reading {
+        guard entry.hasRelay else { throw missingRelay }
+        var probe = entry
+        probe.mode = .relay
+        let result: Reading
+        if let reader { result = try await reader(probe, .relay, false) }
+        else { result = try await read(probe, route: .relay, connected: false) }
+        guard result.connection.mode == .relay, result.snapshot.deviceId == entry.device.id else {
+            throw AgentError.identity
+        }
+        guard result.snapshot.protocolVersion == 1 else { throw AgentError.incompatible }
+        return result
+    }
+
+    static func sync(
+        _ entry: DeviceCredential, active: ConnectionMode?,
+        network: DeviceNetwork = .unknown, reader: Reader? = nil
+    ) async throws -> Reading {
+        if let issue = network.failure { throw issue }
         let mode = entry.mode ?? .automatic
-        if mode == .relay {
-            return try await read(entry, route: .relay, connected: active == .relay)
+        let load: @Sendable (ConnectionMode) async throws -> Reading = { route in
+            if let reader { return try await reader(entry, route, active == route) }
+            return try await read(entry, route: route, connected: active == route)
         }
-        guard mode == .automatic, let access = entry.relayAccess, validAccess(access) else {
-            return try await read(entry, route: .local, connected: active == .local)
+        if mode == .relay { return try await load(.relay) }
+        if mode == .local { return try await load(.local) }
+        guard entry.hasRelay, entry.relayOptOut != true else {
+            if network == .cellular && !hasOverlayAddress(entry) {
+                throw missingRelay
+            }
+            return try await load(.local)
         }
-        return try await firstVerified(preferRelay: active == .relay) { route in
-            try await read(entry, route: route, connected: active == route)
+        if network == .cellular && !hasOverlayAddress(entry) {
+            // No Bonjour or private IP sweep on a mobile carrier network.
+            return try await load(.relay)
         }
+        let preferRelay = network == .cellular || network == .privateTunnel || active == .relay
+        return try await firstVerified(preferRelay: preferRelay, load: load)
     }
 
     // Only state reads race. On a healthy LAN they finish before the relay
@@ -86,7 +155,8 @@ enum DeviceConnection: Sendable {
     static func firstVerified(
         preferRelay: Bool, load: @escaping @Sendable (ConnectionMode) async throws -> Reading
     ) async throws -> Reading {
-        let winner = await withTaskGroup(of: Result<Reading, AgentError>.self) { group in
+        typealias Attempt = (ConnectionMode, Result<Reading, AgentError>)
+        let winner = await withTaskGroup(of: Attempt.self, returning: Result<Reading, AgentError>.self) { group in
             for route in [ConnectionMode.local, .relay] {
                 group.addTask {
                     do {
@@ -96,27 +166,31 @@ enum DeviceConnection: Sendable {
                             try await Task.sleep(for: .seconds(5))
                         }
                         try Task.checkCancellation()
-                        return .success(try await load(route))
+                        return (route, .success(try await load(route)))
                     } catch let error as AgentError {
-                        return .failure(error)
+                        return (route, .failure(error))
                     } catch {
-                        return .failure(.offline)
+                        return (route, .failure(.offline))
                     }
                 }
             }
-            var failure = AgentError.offline
-            for await result in group {
+            var localError = AgentError.offline
+            var relayError: AgentError?
+            for await (route, result) in group {
                 switch result {
-                case .success:
+                case .success(var reading):
                     group.cancelAll()
-                    return result
-                case .failure(.offline):
-                    break
+                    if route == .local { reading.relayIssue = relayError }
+                    return .success(reading)
+                case .failure(.rejected(401, let detail)) where route == .local:
+                    group.cancelAll()
+                    return .failure(.rejected(401, detail))
                 case .failure(let reason):
-                    failure = reason
+                    if route == .relay { relayError = reason }
+                    else { localError = reason }
                 }
             }
-            return .failure(failure)
+            return .failure(relayError ?? localError)
         }
         try Task.checkCancellation()
         return try winner.get()

@@ -51,6 +51,7 @@ struct WelcomeView: View {
 struct PairingView: View {
     @EnvironmentObject private var store: AgentStore
     @Environment(\.dismiss) private var dismiss
+    let recovering: Bool
     @State private var scanning = false
     @State private var cameraChecked = false
     @State private var busy = false
@@ -59,28 +60,30 @@ struct PairingView: View {
     @State private var code = ""
     @State private var manual = false
 
+    init(recovering: Bool = false) { self.recovering = recovering }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 22) {
                     if busy {
-                        ProgressView("正在配对")
+                        ProgressView(recovering ? "正在恢复外网" : "正在连接")
                             .frame(maxWidth: .infinity, minHeight: 240)
                     } else if !cameraChecked && !manual {
                         ProgressView().frame(maxWidth: .infinity, minHeight: 240)
                     } else if scanning && !manual && error == nil {
-                        QRScanner(onCode: submit, onUnavailable: { scanning = false })
+                        QRScanner(recovering: recovering, onCode: submit, onUnavailable: { scanning = false })
                             .aspectRatio(1, contentMode: .fit)
                             .frame(maxWidth: 390)
                             .clipShape(RoundedRectangle(cornerRadius: 26))
-                            .accessibilityLabel("扫描电脑上的配对码")
+                            .accessibilityLabel(recovering ? "扫描电脑上的外网恢复码" : "扫描电脑上的二维码")
                     } else if !manual {
                         Image(systemName: "qrcode.viewfinder")
                             .font(.system(size: 90, weight: .light))
                             .foregroundStyle(AXPalette.accent)
                             .frame(maxWidth: .infinity, minHeight: 170)
                             .accessibilityHidden(true)
-                        Text("相机不可用时，可从照片中选取配对码。")
+                        Text("相机不可用时，可从照片中选取二维码。")
                             .font(.subheadline)
                             .foregroundStyle(AXPalette.muted)
                     }
@@ -91,18 +94,18 @@ struct PairingView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.large)
 
-                        DisclosureGroup("粘贴配对信息", isExpanded: $manual) {
-                            SecureField("完整配对内容", text: $code)
+                        DisclosureGroup(recovering ? "粘贴外网恢复码" : "粘贴配对或恢复信息", isExpanded: $manual) {
+                            SecureField("完整内容", text: $code)
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
                                 .textFieldStyle(.roundedBorder)
                                 .padding(.vertical, 10)
-                            Button("配对") { submit(code) }
+                            Button(recovering ? "恢复外网" : "连接") { submit(code.trimmed) }
                                 .axPrimaryAction()
                                 .disabled(code.trimmed.isEmpty)
                         }
                         .axPanel()
-                        Text("只扫描自己电脑上的配对码。")
+                        Text(recovering ? "请扫描自己电脑上的外网恢复码。" : "只扫描自己电脑上的二维码。")
                             .font(.footnote)
                             .foregroundStyle(AXPalette.muted)
                     }
@@ -110,7 +113,7 @@ struct PairingView: View {
                 .padding(22)
             }
             .axPage()
-            .navigationTitle("连接电脑")
+            .navigationTitle(recovering ? "扫码恢复外网" : "连接电脑")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -130,9 +133,9 @@ struct PairingView: View {
                     defer { photo = nil }
                     do {
                         guard let data = try await item.loadTransferable(type: Data.self),
-                              let text = try await Self.decodeQR(data) else {
+                              let text = try await Self.decodeQR(data, recovering: recovering) else {
                             busy = false
-                            error = "未识别到二维码，请选择清晰完整的配对码。"
+                            error = recovering ? "未识别到外网恢复码。" : "未识别到二维码，请选择清晰完整的照片。"
                             return
                         }
                         await connect(text)
@@ -150,11 +153,15 @@ struct PairingView: View {
     private func submit(_ text: String) {
         guard !busy, error == nil else { return }
         busy = true
-        Task { await connect(text.trimmed) }
+        Task { await connect(text) }
     }
 
     private func connect(_ text: String) async {
         defer { busy = false }
+        if recovering && !text.hasPrefix("agentx-roam:1:") {
+            error = "请使用电脑上的外网恢复码。"
+            return
+        }
         do {
             try await store.pair(text)
             dismiss()
@@ -163,15 +170,17 @@ struct PairingView: View {
         }
     }
 
-    private nonisolated static func decodeQR(_ data: Data) async throws -> String? {
+    private nonisolated static func decodeQR(_ data: Data, recovering: Bool) async throws -> String? {
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
         try VNImageRequestHandler(data: data, options: [:]).perform([request])
-        return request.results?.first?.payloadStringValue
+        let values = (request.results ?? []).compactMap(\.payloadStringValue)
+        return values.first { !recovering || $0.hasPrefix("agentx-roam:1:") }
     }
 }
 
 private struct QRScanner: UIViewControllerRepresentable {
+    let recovering: Bool
     let onCode: (String) -> Void
     let onUnavailable: () -> Void
 
@@ -181,7 +190,7 @@ private struct QRScanner: UIViewControllerRepresentable {
         let view = DataScannerViewController(
             recognizedDataTypes: [.barcode(symbologies: [.qr])],
             qualityLevel: .balanced,
-            recognizesMultipleItems: false,
+            recognizesMultipleItems: recovering,
             isGuidanceEnabled: true,
             isHighlightingEnabled: true
         )
@@ -212,6 +221,7 @@ private struct QRScanner: UIViewControllerRepresentable {
         ) {
             for case .barcode(let item) in addedItems {
                 guard let text = item.payloadStringValue else { continue }
+                if scanner.recovering && !text.hasPrefix("agentx-roam:1:") { continue }
                 dataScanner.stopScanning()
                 scanner.onCode(text)
                 break

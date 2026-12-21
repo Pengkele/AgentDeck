@@ -16,7 +16,8 @@ struct DevicesView: View {
                     }
                 }
                 Button(action: pair) {
-                    Label("连接电脑", systemImage: "qrcode.viewfinder")
+                    let needsRecovery = store.devices.contains { store.relayReadiness($0.id).canRecover }
+                    Label(needsRecovery ? "扫码连接或恢复外网" : "连接电脑", systemImage: "qrcode.viewfinder")
                 }
             }
             .listRowBackground(AXPalette.panel)
@@ -70,9 +71,16 @@ struct DevicesView: View {
                         .font(.caption)
                         .foregroundStyle(AXPalette.muted)
                 }
+                if snapshot?.remote != nil || store.hasRelay(device.id) {
+                    let readiness = store.relayReadiness(device.id)
+                    Label(readiness.title, systemImage: readiness.symbol)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(readiness.color)
+                        .accessibilityHint("查看外网连接详情")
+                }
             }
             Spacer(minLength: 0)
-            StatusPill(online ? (store.activeRoute(device.id) == .relay ? "中继" : "在线") : "离线",
+            StatusPill(online ? (store.activeRoute(device.id) == .relay ? "中继" : "直连") : "离线",
                        color: online ? AXPalette.success : AXPalette.caution)
                 .layoutPriority(1)
         }
@@ -142,6 +150,7 @@ struct DeviceView: View {
     @State private var busy = false
     @State private var removing = false
     @State private var localOnly = false
+    @State private var recovering = false
 
     private var snapshot: Snapshot? { store.snapshots[device.id] }
     private var online: Bool { store.onlineIDs.contains(device.id) }
@@ -149,7 +158,7 @@ struct DeviceView: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("连接状态", value: online
+                LabeledContent("当前连接", value: online
                     ? (store.activeRoute(device.id) == .relay ? "加密中继" : "本地直连") : "离线")
                 if let date = store.lastSync[device.id] {
                     LabeledContent("上次同步", value: date.formatted(date: .abbreviated, time: .shortened))
@@ -169,9 +178,16 @@ struct DeviceView: View {
                 if let message = store.errors[device.id] { Text(message) }
             }
             .listRowBackground(AXPalette.panel)
-            if snapshot?.remote != nil || store.hasRelay(device.id) {
-                RelaySettings(id: device.id)
+            if snapshot?.remote != nil || store.hasRelay(device.id) || !online {
+                RelaySettings(id: device.id) { recovering = true }
                     .listRowBackground(AXPalette.panel)
+            } else if snapshot?.protocolVersion == 1 {
+                Section {
+                    Label("升级 Windows 服务后可使用外网连接。", systemImage: "globe")
+                        .font(.footnote)
+                        .foregroundStyle(AXPalette.muted)
+                }
+                .listRowBackground(AXPalette.panel)
             }
             if let snapshot {
                 ServiceVersion(snapshot: snapshot)
@@ -201,6 +217,7 @@ struct DeviceView: View {
         .axPage()
         .navigationTitle(snapshot?.name ?? device.name)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $recovering) { PairingView(recovering: true) }
         .confirmationDialog(
             localOnly ? "仅从 iPhone 移除？" : "解除与这台电脑的配对？",
             isPresented: $removing,
