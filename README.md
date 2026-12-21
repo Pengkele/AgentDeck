@@ -2,7 +2,7 @@
 
 # AgentX · 在 iPhone 上拍板
 
-AgentX 2.1 的任务在你自己的 Windows 电脑上运行。负责人和监督人把讨论收敛成一份方案。你在手机上批准后，执行人才能改动项目。负责人汇总测试结果，你可以验收或要求再改一轮。
+AgentX 2.1.1 的任务在你自己的 Windows 电脑上运行。负责人和监督人把讨论收敛成一份方案。你在手机上批准后，执行人才能改动项目。负责人汇总测试结果，你可以验收或要求再改一轮。
 
 ![待办、方案审批、项目和团队分工](docs/preview/workflow.png)
 
@@ -10,15 +10,24 @@ AgentX 2.1 的任务在你自己的 Windows 电脑上运行。负责人和监督
 
 ## 第一次使用
 
-[下载 AgentX 2.1.0 安装合集](https://github.com/Pengkele/AgentDeck/releases/download/v2.1.0/AgentX-2.1.0.zip) · [查看最新正式版](https://github.com/Pengkele/AgentDeck/releases/latest)
+[下载 AgentX 2.1.1 安装合集](https://github.com/Pengkele/AgentDeck/releases/download/v2.1.1/AgentX-2.1.1.zip) · [查看最新正式版](https://github.com/Pengkele/AgentDeck/releases/latest)
 
-1. 在已经登录 Codex、Claude Code 或 Antigravity CLI 的电脑上，以普通用户身份双击 `AgentX-Windows-2.1.0.exe`。它会自动安装、注册当前用户登录启动项并打开一次性二维码。Windows 若弹出防火墙提示，只给可信网络授权。
-2. 用 Sideloadly 重签安装 iPhone 包。常规版用 `AgentX-2.1.0-Sideloadly.ipa`。需要桌面和锁屏组件、且签名支持扩展和 App Group 时选 `AgentX-2.1.0-Widgets.ipa`。iOS 最低版本为 17。覆盖 1.7 请保留原签名团队和实际 Bundle ID。旧云端任务不会导入。
+1. 在已经登录 Codex、Claude Code 或 Antigravity CLI 的电脑上，以普通用户身份双击 `AgentX-Windows-2.1.1.exe`。它会自动安装、注册当前用户登录启动项并打开一次性二维码。Windows 若弹出防火墙提示，只给可信网络授权。
+2. 用 Sideloadly 重签安装 iPhone 包。常规版用 `AgentX-2.1.1-Sideloadly.ipa`。需要桌面和锁屏组件、且签名支持扩展和 App Group 时选 `AgentX-2.1.1-Widgets.ipa`。iOS 最低版本为 17。覆盖 1.7 请保留原签名团队和实际 Bundle ID。旧云端任务不会导入。
 3. 在同一可信网络中用 AgentX 扫码。配对码十分钟失效，重新双击同版本安装包可以再生成一个。每台电脑只接受一位手机持有者。手机可以添加多台电脑。
-4. 如已开通专用中继，在「设备」选择电脑，点「开启远程连接」，切到「仅中继」测试，之后用「自动」即可。离开局域网后，手机可以开着 VPN 使用蜂窝网络。两端均需能访问该站点。公开安装包不含中继凭据，详见[中继与直连](docs/relay.md)。
+4. 已配对、已预置中继的电脑会自动上线。旧手机直连时会补齐授权。若手机只开流量，双击已安装的同版程序，在「设备 → 扫码连接或恢复外网」扫描电脑的外网码即可，无需换回同一 Wi-Fi。选「测试外网」独立验证，详见[蜂窝、代理和 VPN](docs/relay.md)。公开安装包不含私人站点凭据。
 5. 打开「项目」，选一个已识别的目录，保存团队与时限，提交目标。首次建议选有版本控制的小项目。若不希望模型主动消耗额度，请保持「自主调研」关闭。
 
 在 [Releases](https://github.com/Pengkele/AgentDeck/releases) 查看已发布的安装包。开发构建可从 [iOS](https://github.com/Pengkele/AgentDeck/actions/workflows/ios.yml) 和 [Windows](https://github.com/Pengkele/AgentDeck/actions/workflows/host.yml) 成功任务的附件取得。开发构建不等同于签名升级渠道的正式版。
+
+## 任务中的动物团队
+
+<p align="center">
+  <img src="docs/preview/organization.gif" width="310" alt="执行中的任务与团队分工">
+  <img src="docs/preview/mascots.gif" width="310" alt="六种动物和各自的工作动作">
+</p>
+
+以上为模拟器演示，右图为检视六种动作的开发预览。打开任务可查看团队图。狮子负责统筹，狐狸调研，猫头鹰监督，小牛和小马执行，小熊猫验收。动画跟随真实调用。点分支看同一岗位的所有成员，点「全部」查看分工、状态、调用次数、耗时和已上报的 Token。每项任务从 288 个球星、歌手、科学家昵称中为各成员分配不重复的名字。昵称只用作标识，返工和重连后保留。
 
 ## 你会看到什么
 
@@ -27,7 +36,7 @@ AgentX 2.1 的任务在你自己的 Windows 电脑上运行。负责人和监督
 | 待办 | 审批方案、验收、查看当前成员与阶段。任务用量可展开看成员、模型、工具和 Token 明细 |
 | 项目 | 配置负责人、监督人、执行人、调研员和验收人。各组最多 32 人，可改岗位、职责、工具、模型和思考强度 |
 | 用量 | 查看可用的订阅窗口、重置时间、最近会话及 AgentX 近七天已上报的 token。第三方 API 费用没有可靠来源时留空 |
-| 设备 | 切换电脑、配置自动、仅本地或仅中继、检查更新和解除配对 |
+| 设备 | 切换电脑、测试外网、诊断代理、扫码恢复、选择连接方式、检查更新和解除配对 |
 
 发起任务时可用 Apple 听写，也可在语音设置里添加能返回文字的 iOS 快捷指令，调用支持该方式的 AI App。识别结果先进入草稿，点「拟定方案」才提交。安装 Widgets 版后，可在锁屏和主屏添加任务和用量看板。点任务详情右上角的图钉，可让看板持续显示指定任务及其 Token 消耗。见 [iPhone 设置](docs/ios.md)。
 

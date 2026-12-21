@@ -4,12 +4,12 @@
 
 扫码内容为原始 JSON {version:1,deviceId:String,name:String,urls:[String],fingerprint:String,code:String}，code 高熵一次性，十分钟有效。POST /v1/pair {code,clientName} → {token:String,deviceId:String}。其余请求均使用 Authorization: Bearer TOKEN。错误为非 2xx {error:String} 中文。拒绝旧版本审批返回 409，请刷新。
 
-GET /v1/state → Snapshot。同一台设备一次拉取所有数据。未配置项目 config=null。
+GET /v1/state → Snapshot。读取一台设备的汇总数据，组织图和成员明细按需读取。未配置项目 config=null。
 
 ```
 Snapshot { deviceId:String, name:String, version:String, protocolVersion:Int, updatedAt:Int, urls:[String]?,
            harnesses:[Harness], projects:[Project], tasks:[Task], usage:[Usage], teamVersion:Int?, remote:Remote? }
-Remote {enabled:Bool, status:String, provisioned:Bool?}
+Remote {enabled:Bool, status:String, provisioned:Bool?, autoDisabled:Bool?, transportVersion:Int?, lastError:String?}
 Harness { id:String, name:String, version:String, auth:String, models:[Model], efforts:[String], canRun:Bool, reason:String }
 Model { id:String, efforts:[String] }
 Project { id:String, name:String, path:String, harnesses:[String], updatedAt:Int, config:Config? }
@@ -19,8 +19,8 @@ Schedule { unit:String, every:Int }
 Binding { harness:String, model:String, effort:String, title:String?, instructions:String? }
 Task { id:String, projectId:String, goal:String, phase:String, plan:String, report:String, revision:Int, updatedAt:Int, createdAt:Int, round:Int,
        activity:Activity?, tokens:Int?, tokenBreakdown:[TaskTokenUsage]? }
-Activity {role:String, number:Int, count:Int, title:String, harness:String, step:String, round:Int, startedAt:Int}
-TaskTokenUsage {role:String, number:Int, harness:String, model:String, tokens:Int, calls:Int}
+Activity {role:String, number:Int, count:Int, title:String, harness:String, step:String, round:Int, startedAt:Int, nickname:String?}
+TaskTokenUsage {role:String, number:Int, harness:String, model:String, tokens:Int, calls:Int, nickname:String?}
 Usage { harness:String, label:String, usedPercent:Double?, resetsAt:Int?, tokens:Int?, cost:Double?, detail:String }
 ```
 
@@ -30,7 +30,21 @@ teamVersion 为 2 时，lead、scout 各为首位，coLeads 和 additionalScouts
 
 activity 仅在成员调用期间出现，序号从 1 开始。任务 tokens 与 tokenBreakdown 只包含工具实际返回的用量，跨轮累计，未上报的旧任务不补零。成员进度和用量变化不会改变审批 revision。
 
-仅直连允许 PUT /v1/remote，发送 {access:String}。automatic 表示取用 Windows 预置凭据，空串表示关闭。成功返回 {enabled:Bool,access:String?}，只在开启时向认证手机返回站点凭据。状态接口只返回是否已配置和 disabled、connecting、online、offline。详见[中继与直连](relay.md)。
+### 成员明细
+
+2.1.1 增加经授权的 GET /v1/tasks/{taskId}/team，支持直连和加密中继。taskId 是小写 UUIDv4。未知或隐藏任务返回 404。客户端核对任务、轮次、阶段、审批修订和当前设备，丢弃过期响应。
+
+    TaskTeam {taskId:String, revision:Int, round:Int, phase:String, members:[AgentMember]}
+    AgentMember {role:String, number:Int, title:String, harness:String, model:String, effort:String,
+                 state:String, step:String, detail:String, calls:Int, elapsedSeconds:Int,
+                 startedAt:Int?, updatedAt:Int?, tokens:Int?, passedChecks:Int?, totalChecks:Int?,
+                 nickname:String?, nameCategory:String?}
+
+同一任务按 role 和 number 区分岗位，number 从 1 开始。nickname 是任务内稳定的文字昵称，nameCategory 仅在成员明细中出现。state 可为 queued、working、done、blocked、failed、skipped 或 unknown。当前调用只有 working 带 startedAt。elapsedSeconds 是本轮已结束调用累计耗时，calls 是相应调用次数。tokens 是同一任务中该岗位和绑定工具、模型的累计上报值。detail 只展示分工摘要或结构化的步骤结果。旧记录缺失时不伪造进度。附表 ax_team_progress 不更改旧服务使用的表结构或 user_version。
+
+### 中继
+
+仅直连允许 PUT /v1/remote，发送 {access:String}。automatic 表示取用 Windows 预置凭据，空串表示关闭。成功返回 {enabled:Bool,access:String?}，只在开启时向认证手机返回站点凭据。状态接口的 remote 支持 enabled、provisioned、autoDisabled、status、transportVersion 和 lastError。版本 1 保留原始直连开通通道，版本 2 用于已有配对的离线恢复。lastError 只含固定诊断文本。详见[中继与直连](relay.md)。
 
 以下写请求成功均返回 {ok:true}，随后重拉状态。配置必须在提交前保存。
 
