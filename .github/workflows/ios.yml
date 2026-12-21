@@ -1,0 +1,50 @@
+name: AgentX iOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    tags: ["v*", "ios-v*"]
+    paths: ["ios/**", "scripts/ios-*", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["ios/**", "scripts/ios-*", ".github/workflows/ios.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iphone-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Select build tools
+        run: |
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          xcodegen --version
+      - name: Build and validate both device packages
+        run: bash scripts/ios-package.sh
+      - name: Run XCTest and capture the interface
+        run: bash scripts/ios-test.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: AgentX-iOS
+          path: dist/ios/
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: AgentX-Screenshots
+          path: build/ios/screenshots/
+          if-no-files-found: ignore
+          compression-level: 0

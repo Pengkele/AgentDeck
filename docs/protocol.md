@@ -1,0 +1,34 @@
+# AgentX 1 · iPhone 与个人电脑
+
+所有时间为整数 Unix 秒，JSON 字段为 camelCase。所有列出的字段均返回，空字符串代表未设置，? 表示可为 null。未识别的新增字段应忽略。HTTPS，扫码固定证书 DER 的 SHA256 小写 hex。Bonjour 服务 _agentx._tcp. 名称为 deviceId，小写 UUID。服务端推荐端口 47261。地址顺序优先内网或专用网络。只有通过相同证书验证后才能发送数据。
+
+扫码内容为原始 JSON {version:1,deviceId:String,name:String,urls:[String],fingerprint:String,code:String}，code 高熵一次性，十分钟有效。POST /v1/pair {code,clientName} → {token:String,deviceId:String}。其余请求均使用 Authorization: Bearer TOKEN。错误为非 2xx {error:String} 中文。拒绝旧版本审批返回 409，请刷新。
+
+GET /v1/state → Snapshot。同一台设备一次拉取所有数据。未配置项目 config=null。
+
+```
+Snapshot { deviceId:String, name:String, version:String, protocolVersion:Int, updatedAt:Int, urls:[String]?,
+           harnesses:[Harness], projects:[Project], tasks:[Task], usage:[Usage] }
+Harness { id:String, name:String, version:String, auth:String, models:[Model], efforts:[String], canRun:Bool, reason:String }
+Model { id:String, efforts:[String] }
+Project { id:String, name:String, path:String, harnesses:[String], updatedAt:Int, config:Config? }
+Config { lead:Binding, supervisors:[Binding], executors:[Binding], scout:Binding, minutes:Int, schedule:Schedule }
+Schedule { unit:String, every:Int }
+Binding { harness:String, model:String, effort:String }
+Task { id:String, projectId:String, goal:String, phase:String, plan:String, report:String, revision:Int, updatedAt:Int, createdAt:Int, round:Int }
+Usage { harness:String, label:String, usedPercent:Double?, resetsAt:Int?, tokens:Int?, cost:Double?, detail:String }
+```
+
+harness 为 codex、claude 或 agy，model 或 effort 空字符串为跟随本机默认。可选择本机已有模型，兼容自定义 API 别名。1–8 名执行、1–4 名监督，minutes 1–1440，unit 为 off、hour、day、week 或 month，every 1–99。usage 用量为 0–100 已用百分比，cost 为美元。phase 为 research、planning、awaiting_plan、executing、verifying、awaiting_result、completed、cancelled、failed。相同项目只允许一个未结任务。
+
+以下写请求成功均返回 {ok:true}，随后重拉状态。配置必须在提交前保存。
+
+- PUT /v1/projects/{projectId}/config 请求体直接是 Config。
+- POST /v1/projects/{projectId}/tasks 请求体 {goal:String}。
+- POST /v1/tasks/{taskId}/decision 请求体 {revision:Int,action:String,note:String}。awaiting_plan 用 approve、revise，awaiting_result 用 accept、revise，failed 用 retry。未完结的任务可 cancel。revise 必须有意见。
+- POST /v1/refresh 请求体 {}，重新扫描设备，用于手动刷新。
+- DELETE /v1/pair 解绑当前手机，撤销令牌。
+
+一台 iPhone 可管理多台电脑。每台电脑保留一位持有者，再次在电脑端显示二维码并成功扫码会替换原手机。解绑不会撤销已经批准的工作或定时调研。URLs 随网络变化更新，只有内网 IPv4 与私人组网地址可用。
+
+GET /v1/update → {version:String,available:Bool}。POST /v1/update {version:String} 会校验签名、暂存并切换到手机选定的兼容版本。存在运行中任务时拒绝升级。服务成功启动后才确认新版本，手机重新连接并核对版本。

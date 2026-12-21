@@ -1,0 +1,278 @@
+import SwiftUI
+import UserNotifications
+
+struct DevicesView: View {
+    @EnvironmentObject private var store: AgentStore
+    let pair: () -> Void
+
+    var body: some View {
+        List {
+            Section("已配对的电脑") {
+                ForEach(store.devices) { device in
+                    NavigationLink {
+                        DeviceView(device: device)
+                    } label: {
+                        deviceRow(device)
+                    }
+                }
+                Button(action: pair) {
+                    Label("连接电脑", systemImage: "qrcode.viewfinder")
+                }
+            }
+            if let selected = store.snapshot {
+                Section {
+                    ForEach(selected.harnesses) { tool in
+                        ToolSummary(tool: tool)
+                    }
+                    if selected.harnesses.isEmpty {
+                        Text("未检测到工具").foregroundStyle(AXPalette.muted)
+                    }
+                } header: {
+                    Text("\(selected.name) · 本机工具").textCase(nil)
+                }
+            }
+            Section {
+                NotificationPreference()
+                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                    LabeledContent("iPhone 版本", value: version)
+                }
+            }
+        }
+        .navigationTitle("设备")
+        .axPage()
+        .refreshable { try? await store.refresh() }
+    }
+
+    private func deviceRow(_ device: PairedDevice) -> some View {
+        let online = store.onlineIDs.contains(device.id)
+        let snapshot = store.snapshots[device.id]
+        let pending = snapshot?.tasks.filter(\.needsAction).count ?? 0
+        return HStack(spacing: 12) {
+            AXSymbol(name: "desktopcomputer")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(snapshot?.name ?? device.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if device.id == store.selectedID {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(AXPalette.accent)
+                            .accessibilityLabel("当前电脑")
+                    }
+                }
+                if let snapshot {
+                    Text("服务 \(snapshot.version) · \(pending) 项待办")
+                        .font(.caption)
+                        .foregroundStyle(AXPalette.muted)
+                }
+            }
+            Spacer(minLength: 0)
+            StatusPill(online ? "在线" : "离线", color: online ? AXPalette.success : AXPalette.caution)
+                .layoutPriority(1)
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+private struct ToolSummary: View {
+    let tool: Harness
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(tool.name).font(.body.weight(.medium))
+                if !tool.version.isEmpty {
+                    Text(tool.version)
+                        .font(.caption)
+                        .foregroundStyle(AXPalette.muted)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(tool.canRun ? tool.auth : tool.reason)
+                .foregroundStyle(tool.canRun ? AXPalette.muted : AXPalette.caution)
+                .font(.footnote)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+private struct NotificationPreference: View {
+    @AppStorage("agentx.notificationsEnabled") private var enabled = true
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+    @State private var denied = false
+
+    var body: some View {
+        Toggle("审批与验收提醒", isOn: $enabled)
+            .tint(AXPalette.blue)
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                let settings = await UNUserNotificationCenter.current().notificationSettings()
+                denied = settings.authorizationStatus == .denied
+            }
+            .onChange(of: enabled) { _, value in
+                if value {
+                    Task {
+                        let center = UNUserNotificationCenter.current()
+                        _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+                        let settings = await center.notificationSettings()
+                        denied = settings.authorizationStatus == .denied
+                    }
+                }
+            }
+        if enabled && denied {
+            Button("在系统设置中允许通知") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            }
+        }
+    }
+}
+
+private struct DeviceView: View {
+    @EnvironmentObject private var store: AgentStore
+    @Environment(\.dismiss) private var dismiss
+    let device: PairedDevice
+    @State private var error: String?
+    @State private var busy = false
+    @State private var removing = false
+    @State private var localOnly = false
+
+    private var snapshot: Snapshot? { store.snapshots[device.id] }
+    private var online: Bool { store.onlineIDs.contains(device.id) }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("连接状态", value: online ? "在线" : "离线")
+                if let date = store.lastSync[device.id] {
+                    LabeledContent("上次同步", value: date.formatted(date: .abbreviated, time: .shortened))
+                }
+                if store.selectedID != device.id {
+                    Button("切换到这台电脑") { store.select(device.id) }
+                } else {
+                    Button("重新同步") {
+                        Task {
+                            do { try await store.refresh() }
+                            catch { self.error = error.localizedDescription }
+                        }
+                    }
+                    .disabled(store.isRefreshing)
+                }
+            } footer: {
+                if let message = store.errors[device.id] { Text(message) }
+            }
+            if let snapshot {
+                ServiceVersion(snapshot: snapshot)
+                Section("本机工具") {
+                    ForEach(snapshot.harnesses) { tool in
+                        ToolSummary(tool: tool)
+                    }
+                }
+            }
+            Section {
+                Button("解除配对", role: .destructive) {
+                    localOnly = false
+                    removing = true
+                }
+                if !online {
+                    Button("仅从 iPhone 移除", role: .destructive) {
+                        localOnly = true
+                        removing = true
+                    }
+                }
+            }
+        }
+        .disabled(busy)
+        .axPage()
+        .navigationTitle(snapshot?.name ?? device.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            localOnly ? "仅从 iPhone 移除？" : "解除与这台电脑的配对？",
+            isPresented: $removing,
+            titleVisibility: .visible
+        ) {
+            Button(localOnly ? "从 iPhone 移除" : "解除配对", role: .destructive) { remove() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(localOnly ? "此操作只删除本机记录，电脑上的授权仍然有效。" : "授权将被撤销。再次连接需要重新扫码。")
+        }
+        .axError($error)
+    }
+
+    private func remove() {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                if localOnly { try store.forget(device.id) }
+                else { try await store.unpair(device.id) }
+                dismiss()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+private struct ServiceVersion: View {
+    @EnvironmentObject private var store: AgentStore
+    let snapshot: Snapshot
+    @State private var pending: ServiceUpdate?
+    @State private var current = false
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        Section("Windows 服务") {
+            LabeledContent("当前版本", value: snapshot.version)
+            LabeledContent("协议版本", value: String(snapshot.protocolVersion))
+            Button(action: check) {
+                HStack {
+                    Text("检查更新")
+                    Spacer()
+                    if busy {
+                        ProgressView()
+                    } else if current {
+                        Text("已是最新版本").font(.footnote).foregroundStyle(AXPalette.muted)
+                    }
+                }
+            }
+            .disabled(busy || !store.onlineIDs.contains(snapshot.deviceId) || snapshot.protocolVersion != 1)
+            .confirmationDialog(
+                "升级 Windows 服务？",
+                isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+                titleVisibility: .visible,
+                presenting: pending
+            ) { version in
+                Button("安装 \(version.version)") { install(version) }
+                Button("稍后", role: .cancel) {}
+            } message: { _ in
+                Text("服务将短暂重启，手机会自动重连。")
+            }
+            .axError($error)
+        }
+    }
+
+    private func check() {
+        busy = true
+        current = false
+        Task {
+            defer { busy = false }
+            do {
+                let update = try await store.checkUpdate(snapshot.deviceId)
+                if update.available { pending = update }
+                else { current = true }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func install(_ update: ServiceUpdate) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await store.installUpdate(snapshot.deviceId, version: update.version) }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+}

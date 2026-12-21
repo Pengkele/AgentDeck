@@ -1,0 +1,223 @@
+import AVFoundation
+import PhotosUI
+import SwiftUI
+import Vision
+import VisionKit
+
+struct WelcomeView: View {
+    let connect: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                VStack(spacing: 14) {
+                    Image("Brand")
+                        .resizable()
+                        .frame(width: 90, height: 90)
+                        .clipShape(RoundedRectangle(cornerRadius: 21, style: .continuous))
+                        .accessibilityHidden(true)
+                    Text("AgentX")
+                        .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                    Text("在 iPhone 上审批方案、验收成果")
+                        .font(.subheadline)
+                        .multilineTextAlignment(.center)
+                }
+                .foregroundStyle(.white)
+                .padding(.vertical, 68)
+                .frame(maxWidth: .infinity)
+                .background(MagneticField())
+                .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+
+                Text("在电脑上启动 AgentX 服务，扫描配对码，项目会自动同步到手机。")
+                    .font(.body)
+                    .foregroundStyle(AXPalette.muted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 15)
+
+                Button(action: connect) {
+                    Label("连接电脑", systemImage: "qrcode.viewfinder")
+                        .frame(maxWidth: .infinity)
+                }
+                .axPrimaryAction()
+            }
+            .padding(22)
+            .padding(.top, 28)
+        }
+        .axPage()
+    }
+}
+
+struct PairingView: View {
+    @EnvironmentObject private var store: AgentStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var scanning = false
+    @State private var busy = false
+    @State private var error: String?
+    @State private var photo: PhotosPickerItem?
+    @State private var code = ""
+    @State private var manual = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 22) {
+                    if busy {
+                        ProgressView("正在配对")
+                            .frame(maxWidth: .infinity, minHeight: 240)
+                    } else if scanning && !manual && error == nil {
+                        QRScanner(onCode: submit, onUnavailable: { scanning = false })
+                            .aspectRatio(1, contentMode: .fit)
+                            .frame(maxWidth: 390)
+                            .clipShape(RoundedRectangle(cornerRadius: 26))
+                            .accessibilityLabel("扫描电脑上的配对码")
+                    } else if !manual {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 90, weight: .light))
+                            .foregroundStyle(AXPalette.accent)
+                            .frame(maxWidth: .infinity, minHeight: 170)
+                            .accessibilityHidden(true)
+                        Text("相机不可用时，可从照片中选取配对码。")
+                            .font(.subheadline)
+                            .foregroundStyle(AXPalette.muted)
+                    }
+                    if !busy {
+                        PhotosPicker(selection: $photo, matching: .images) {
+                            Label("从照片选取", systemImage: "photo")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+
+                        DisclosureGroup("粘贴配对信息", isExpanded: $manual) {
+                            SecureField("完整配对内容", text: $code)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .textFieldStyle(.roundedBorder)
+                                .padding(.vertical, 10)
+                            Button("配对") { submit(code) }
+                                .axPrimaryAction()
+                                .disabled(code.trimmed.isEmpty)
+                        }
+                        .axPanel()
+                        Text("只扫描自己电脑上的配对码。")
+                            .font(.footnote)
+                            .foregroundStyle(AXPalette.muted)
+                    }
+                }
+                .padding(22)
+            }
+            .axPage()
+            .navigationTitle("连接电脑")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.disabled(busy)
+                }
+            }
+            .task {
+                guard DataScannerViewController.isSupported else { return }
+                let allowed = await AVCaptureDevice.requestAccess(for: .video)
+                scanning = allowed && DataScannerViewController.isAvailable
+            }
+            .onChange(of: photo) { _, item in
+                guard let item, !busy else { return }
+                busy = true
+                Task {
+                    defer { photo = nil }
+                    do {
+                        guard let data = try await item.loadTransferable(type: Data.self),
+                              let text = try await Self.decodeQR(data) else {
+                            busy = false
+                            error = "未识别到二维码，请选择清晰完整的配对码。"
+                            return
+                        }
+                        await connect(text)
+                    } catch {
+                        busy = false
+                        self.error = "读取照片失败，请重新选取。"
+                    }
+                }
+            }
+            .axError($error)
+        }
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func submit(_ text: String) {
+        guard !busy, error == nil else { return }
+        busy = true
+        Task { await connect(text.trimmed) }
+    }
+
+    private func connect(_ text: String) async {
+        defer { busy = false }
+        do {
+            try await store.pair(text)
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private nonisolated static func decodeQR(_ data: Data) async throws -> String? {
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try VNImageRequestHandler(data: data, options: [:]).perform([request])
+        return request.results?.first?.payloadStringValue
+    }
+}
+
+private struct QRScanner: UIViewControllerRepresentable {
+    let onCode: (String) -> Void
+    let onUnavailable: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let view = DataScannerViewController(
+            recognizedDataTypes: [.barcode(symbologies: [.qr])],
+            qualityLevel: .balanced,
+            recognizesMultipleItems: false,
+            isGuidanceEnabled: true,
+            isHighlightingEnabled: true
+        )
+        view.delegate = context.coordinator
+        DispatchQueue.main.async { [weak view] in
+            guard let view, view.delegate != nil else { return }
+            do { try view.startScanning() } catch { onUnavailable() }
+        }
+        return view
+    }
+
+    func updateUIViewController(_ view: DataScannerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ view: DataScannerViewController, coordinator: Coordinator) {
+        view.delegate = nil
+        view.stopScanning()
+    }
+
+    @MainActor final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let scanner: QRScanner
+
+        init(_ scanner: QRScanner) { self.scanner = scanner }
+
+        func dataScanner(
+            _ dataScanner: DataScannerViewController,
+            didAdd addedItems: [RecognizedItem],
+            allItems: [RecognizedItem]
+        ) {
+            for case .barcode(let item) in addedItems {
+                guard let text = item.payloadStringValue else { continue }
+                dataScanner.stopScanning()
+                scanner.onCode(text)
+                break
+            }
+        }
+
+        func dataScanner(
+            _ dataScanner: DataScannerViewController,
+            becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable
+        ) {
+            scanner.onUnavailable()
+        }
+    }
+}
