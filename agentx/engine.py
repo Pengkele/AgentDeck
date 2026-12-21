@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from . import prompts
+from . import prompts, team_progress
 
 
 _PUBLIC = "id projectId goal phase plan report revision updatedAt createdAt round".split()
@@ -137,6 +137,7 @@ class Engine:
                     PRIMARY KEY(taskId, role, number, harness, model)
                 )
             """)
+            team_progress.install(conn)
             return conn
         except Exception:
             conn.close()
@@ -327,6 +328,17 @@ class Engine:
         """, (-1 if limit is None else max(0, limit),))
         return [self._public(row) for row in rows]
 
+    def team(self, task_id):
+        if not isinstance(task_id, str):
+            raise ValueError("任务不存在")
+        row = self._db.execute(
+            "SELECT * FROM ax_tasks WHERE id=? AND hidden=0", (task_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("任务不存在")
+        task = self._public(row)
+        return team_progress.snapshot(self._db, row, task.get("activity"), task.get("tokenBreakdown", []))
+
     def _occupied(self, project_id, cwd):
         # A cancelled child may still be unwinding its process tree.
         if any(not task.done() and _overlap(key, cwd) for key, task in self._jobs.values()):
@@ -349,7 +361,9 @@ class Engine:
                 # Fold missed intervals into one survey after sleep or network downtime.
                 self._db.execute("UPDATE ax_projects SET due=? WHERE id=?",
                                  (_next_due(cfg["schedule"], now), project["id"]))
-        return self._row(task_id)
+        row = self._row(task_id)
+        team_progress.seed(self._db, row)
+        return row
 
     def submit(self, project_id, goal):
         project = self._project(project_id)
@@ -389,6 +403,7 @@ class Engine:
                 self._jobs[task_id][1].cancel()
         elif action == "approve" and phase == "awaiting_plan":
             row = self._change(row, "executing")
+            team_progress.queue_checks(self._db, row)
         elif action == "accept" and phase == "awaiting_result":
             row = self._change(row, "completed")
         elif ((action == "revise" and phase in ("awaiting_plan", "awaiting_result"))
@@ -408,6 +423,7 @@ class Engine:
                 round=row["round"] + 1, config=_encode(config), remaining=config["minutes"] * 60,
                 plan="", report="", proposal="{}", previous=_encode(previous),
             )
+            team_progress.seed(self._db, row)
         else:
             raise ValueError("此阶段不支持该操作")
         self._launch(row)
@@ -477,15 +493,7 @@ class _Round:
     def __init__(self, engine, row, deadline):
         self.engine, self.row, self.deadline = engine, row, deadline
         self.config = json.loads(row["config"])
-        self.members = {
-            "lead": [self.config["lead"], *self.config.get("coLeads", [])],
-            "scout": [self.config["scout"], *self.config.get("additionalScouts", [])],
-            "supervisor": self.config["supervisors"],
-            "executor": self.config["executors"],
-            # An absent group means each supervisor's existing verification is also
-            # their acceptance decision. Upgrades must not silently double the calls.
-            "acceptor": self.config.get("acceptors", []),
-        }
+        self.members = team_progress.roster(self.config)
         self.workers = len(self.members["executor"])
         self.reviewers = [("lead", n) for n in range(2, len(self.members["lead"]) + 1)]
         self.reviewers.extend(("supervisor", n) for n in range(1, len(self.members["supervisor"]) + 1))
@@ -524,25 +532,35 @@ class _Round:
         task_id = self.row["id"]
         # Progress is ephemeral and never changes an approval revision. It cannot
         # survive cancellation, a failed CLI invocation or a host restart.
-        self.engine._activities[task_id] = dict(
+        activity = dict(
             role=role, number=number, count=len(self.members[role]), title=binding.get("title", ""),
             harness=binding["harness"], step=step, round=self.row["round"], startedAt=_now(),
         )
+        team_progress.begin(self.engine._db, self.row, activity)
+        self.engine._activities[task_id] = activity
+        started_ns = time.monotonic_ns()
+        answer, elapsed_ms, cancelled = None, None, False
         try:
             result = await self.engine._runner(
                 role=role, binding={key: binding[key] for key in ("harness", "model", "effort")},
                 cwd=self.row["cwd"], project_id=self.row["projectId"],
                 prompt=message, timeout=self._remaining(),
             )
-        finally:
-            self.engine._activities.pop(task_id, None)
-        self.engine._record_task_tokens(task_id, role, number, binding, result.get("tokens"))
-        self._guard()  # Ignore a late reply even if the runner swallowed cancellation.
-        count = len(self.plan["checks"]) if step == "verify" else self.workers
-        try:
-            return prompts.parse(step, result.get("text"), count)
+            elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
+            self.engine._record_task_tokens(task_id, role, number, binding, result.get("tokens"))
+            self._guard()  # Ignore a late reply even if the runner swallowed cancellation.
+            count = len(self.plan["checks"]) if step == "verify" else self.workers
+            answer = prompts.parse(step, result.get("text"), count)
+            return answer
         except prompts.InvalidReply as error:
             raise prompts.InvalidReply(f"{role} · {error}") from error
+        except asyncio.CancelledError:
+            cancelled = self.engine._row(task_id)["phase"] == "cancelled"
+            raise
+        finally:
+            self.engine._activities.pop(task_id, None)
+            team_progress.finish(self.engine._db, self.row, activity, answer, _now(),
+                                 elapsed_ms, cancelled=cancelled)
 
     async def run(self):
         if self.row["phase"] == "research" and not await self._survey():
@@ -641,6 +659,7 @@ class _Round:
                 blocked = fix["text"]
                 break
             self._advance("executing")
+            team_progress.queue_checks(self.engine._db, self.row)
             blocked = await self._perform(fix["worker"], fix["text"], work)
         summary = await self._ask("report", "lead", **feedback, blocked=blocked)
         verdict = "执行受阻" if blocked else ("验收通过" if passed else "存在未通过项")

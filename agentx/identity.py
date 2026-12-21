@@ -17,6 +17,7 @@ from uuid import uuid4
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from . import PROTOCOL
 
@@ -85,16 +86,24 @@ class Identity:
             return hashlib.sha256(b"AgentX/owner/v1/" + self._digest).hexdigest()
         return None
 
+    def relay_key(self, salt: bytes, purpose: bytes) -> bytes:
+        """Derive a purpose-bound key without keeping the phone's bearer token."""
+        if self._digest is None or len(self._digest) != 32:
+            raise ValueError("需要先配对手机")
+        return HKDF(hashes.SHA256(), 32, salt, b"AgentX/relay/v2/" + purpose).derive(self._digest)
+
     @property
     def active(self):
         return bool(self._code and self._clock() < self._until)
 
-    def display(self, urls: list[str]):
+    def display(self, urls: list[str], *, roaming: str = ""):
         self._code = secrets.token_urlsafe(32)
         self._until = self._clock() + 600
-        self._show(json.dumps(dict(version=PROTOCOL, deviceId=self.device_id, name=self.name,
-                                   urls=urls, fingerprint=self.fingerprint, code=self._code),
-                              separators=(",", ":"), ensure_ascii=False))
+        payload = dict(version=PROTOCOL, deviceId=self.device_id, name=self.name,
+                       urls=urls, fingerprint=self.fingerprint, code=self._code)
+        if roaming and self.paired:
+            payload["roaming"] = roaming
+        self._show(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
 
     def expire(self, force=False):
         if self._code and (force or not self.active):

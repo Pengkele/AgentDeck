@@ -135,6 +135,16 @@ async def test_real_tls_to_decision_and_feedback(phone):
     snapshot = await request("GET", "state")
     task = snapshot["tasks"][0]
     assert task["plan"] and not task["report"]
+    roster_path = f"tasks/{task['id']}/team"
+    team = await request("GET", roster_path)
+    assert team["taskId"] == task["id"] and team["revision"] == task["revision"]
+    assert len(team["members"]) == 4 and "members" not in task
+    names = {(m["role"], m["number"]): m["nickname"] for m in team["members"]}
+    assert len(set(names.values())) == 4 and all(m["nameCategory"] for m in team["members"])
+    assert not any(field in member for member in team["members"] for field in ("prompt", "instructions", "cwd"))
+    await request("GET", "tasks/invalid/team", 404)
+    await request("GET", "tasks/00000000-0000-4000-8000-000000000000/team", 404)
+    await request("POST", roster_path, 405)
     url = f"tasks/{task['id']}/decision"
     decision = {"revision": task["revision"], "action": "approve"}
     await request("POST", url, json=decision)
@@ -148,7 +158,11 @@ async def test_real_tls_to_decision_and_feedback(phone):
     assert "验收通过" in task["report"]
     await request("POST", url, json={"revision": task["revision"], "action": "accept"})
     assert (await request("GET", "state"))["tasks"][0]["phase"] == "completed"
+    closed = await request("GET", roster_path)
+    assert {(m["role"], m["number"]): m["nickname"] for m in closed["members"]} == names
+    assert all(m["state"] != "working" for m in closed["members"])
     await request("DELETE", "pair")
+    await request("GET", roster_path, 401)
     await request("GET", "state", 401)
 
 
@@ -232,7 +246,8 @@ async def test_relay_enable_from_trusted_phone_restart_disable_revoke(phone, mon
     monkeypatch.setattr(remote.vault, "delete", lambda key: vault.pop(key, None))
 
     class Stub:
-        def __init__(self, directory, device_id, seed, credential, port, fingerprint):
+        def __init__(self, directory, device_id, seed, credential, port, fingerprint, *, roaming=False):
+            assert not roaming
             assert credential == access and len(seed) == 32 and fingerprint == host.identity.fingerprint
             self.stopped, self.status = asyncio.Event(), "online"
             workers.append(self)

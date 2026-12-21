@@ -11,7 +11,10 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import ssl
 import time
+import urllib.request
+from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 from uuid import UUID
 
@@ -27,7 +30,7 @@ _PREFIX = b"AgentX/relay/v1/"
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _UUID4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 _ALLOWED = {
-    "GET": re.compile(r"/v1/(?:state|update)"),
+    "GET": re.compile(rf"/v1/(?:state|update|tasks/{_UUID4}/team)"),
     "POST": re.compile(
         rf"/v1/(?:refresh|update|projects/[0-9a-f]{{24}}/tasks|tasks/{_UUID4}/decision)"
     ),
@@ -36,9 +39,60 @@ _ALLOWED = {
 }
 _MAX_REQUEST = 5 * 1024**2
 _MAX_REPLY = 12 * 1024**2
+_EXPIRED = "请求已过期，请同步手机和电脑时间"
 
 
-def seed(token: str) -> bytes:
+class _SiteError(ValueError):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__("中继请求失败")
+
+
+class _ProxyError(ValueError):
+    pass
+
+
+class _Oversized(ValueError):
+    pass
+
+
+def _diagnosis(exc: Exception) -> str:
+    # OS and HTTP exception text may contain a proxy URI, local path or token.
+    if isinstance(exc, _SiteError):
+        if exc.status in (401, 403):
+            return "中继授权失效"
+        if exc.status == 407:
+            return "系统代理需要认证"
+        if exc.status == 410:
+            return "中继请求已失效"
+        if exc.status == 413:
+            return "中继消息过大"
+        if exc.status == 429:
+            return "中继暂时限流"
+        return "中继服务暂不可用" if exc.status >= 500 else "中继拒绝连接"
+    if isinstance(exc, _ProxyError):
+        return "系统代理配置不受支持"
+    if isinstance(exc, (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError)):
+        return "系统代理连接失败"
+    if isinstance(exc, (aiohttp.ClientSSLError, ssl.SSLError)):
+        return "中继证书验证失败"
+    if isinstance(exc, aiohttp.ClientConnectorDNSError):
+        return "无法解析中继地址"
+    if isinstance(exc, TimeoutError):
+        return "中继连接超时"
+    if isinstance(exc, sqlite3.Error):
+        return "无法核验中继请求记录"
+    if isinstance(exc, (ValueError, RecursionError)):
+        return "中继回复异常"
+    return "电脑无法连接中继"
+
+
+def seed(token: str, *, roaming_access: str | None = None) -> bytes:
+    if roaming_access is not None:
+        if not _TOKEN.fullmatch(roaming_access):
+            raise ValueError("无效的中继凭据")
+        return HKDF(hashes.SHA256(), 32, roaming_access.encode("ascii"),
+                    b"AgentX/relay/v2/roaming").derive(hashlib.sha256(token.encode()).digest())
     return hashlib.sha256(_PREFIX + b"seed/" + token.encode("utf-8")).digest()
 
 
@@ -75,17 +129,35 @@ class _Codec:
 
 
 def _proxy():
-    # urllib consults the Windows user's Internet Settings too. Do not enable
-    # aiohttp trust_env, which would also allow implicit .netrc credentials.
-    proxy = getproxies().get("https")
-    return proxy if proxy and not proxy_bypass(_SITE_HOST) else None
+    # An environment containing only NO_PROXY masks Windows settings in
+    # urllib.getproxies(). Still honour explicit bypass and registry exclusions.
+    if proxy_bypass(_SITE_HOST) or proxy_bypass(f"{_SITE_HOST}:443"):
+        return None
+    configured = getproxies()
+    proxy = configured.get("https") or configured.get("all")
+    if not proxy and hasattr(urllib.request, "getproxies_registry"):
+        proxy = urllib.request.getproxies_registry().get("https")
+        if proxy and urllib.request.proxy_bypass_registry(_SITE_HOST):
+            return None
+    if not proxy:
+        return None
+    # Never substitute a guessed host/port or fall back to a direct connection
+    # after an explicit proxy failed. Keep trust_env off to avoid implicit netrc.
+    try:
+        url = urlsplit(proxy)
+        if (url.scheme in {"http", "https"} and url.hostname and url.port != 0
+                and url.path in {"", "/"} and not url.query and not url.fragment):
+            return proxy
+    except ValueError:
+        pass
+    raise _ProxyError("代理格式不受支持")
 
 
 async def _read(response, limit):
     data = bytearray()
     async for chunk in response.content.iter_chunked(65536):
         if len(data) + len(chunk) > limit:
-            raise ValueError("消息过大")
+            raise _Oversized("消息过大")
         data.extend(chunk)
     return bytes(data)
 
@@ -103,8 +175,10 @@ async def _post(client, access, endpoint, payload):
         headers={"OAI-Sites-Authorization": f"Bearer {access}"},
         proxy=await asyncio.to_thread(_proxy), allow_redirects=False,
     ) as response:
-        if response.status != 200 or response.content_type != "application/json":
-            raise ValueError("中继连接失败")
+        if response.status != 200:
+            raise _SiteError(response.status)
+        if response.content_type != "application/json":
+            raise ValueError("中继回复格式异常")
         body = json.loads(await _read(response, _MAX_REQUEST + 1024))
         if (not isinstance(body, dict)
                 or (endpoint == "poll" and body and body.keys() != {"id", "box"})
@@ -122,8 +196,8 @@ async def check_access(access: str) -> None:
         async with _client() as client:
             if await _post(client, access, "poll", proof) == {}:
                 return
-    except (aiohttp.ClientError, OSError, ValueError, RecursionError):
-        pass
+    except (aiohttp.ClientError, OSError, ValueError, RecursionError) as exc:
+        raise ValueError(_diagnosis(exc)) from None
     raise ValueError("无法连接中继，请检查网络和接入码")
 
 
@@ -139,8 +213,10 @@ def _reserve(path: Path, ident: str, expires: int) -> bool:
 
 class Relay:
     def __init__(self, directory: Path, device_id: str, digest: bytes, access: str, port: int,
-                 fingerprint: str):
-        if (not _TOKEN.fullmatch(access) or secrets.compare_digest(seed(access), digest)
+                 fingerprint: str, *, roaming=False):
+        self._roaming_access = access if roaming else None
+        if (not _TOKEN.fullmatch(access)
+                or secrets.compare_digest(seed(access, roaming_access=self._roaming_access), digest)
                 or type(port) is not int or not 1 <= port <= 65535
                 or not re.fullmatch("[0-9a-f]{64}", fingerprint)):
             raise ValueError("无效的中继配置")
@@ -154,6 +230,7 @@ class Relay:
         self._stop = asyncio.Event()
         self._poll = None
         self.status = "connecting"
+        self.last_error = ""
 
     def stop(self):
         self._stop.set()
@@ -168,9 +245,9 @@ class Relay:
         payload = json.loads(self._codec.open("request", ident, box).decode("utf-8"))
         token, expires = payload["token"], payload["expires"]
         method, path = payload["method"], payload["path"]
-        now = int(time.time())
-        if (type(expires) is not int or not now <= expires <= now + 90
-                or not _TOKEN.fullmatch(token) or not secrets.compare_digest(seed(token), self._seed)
+        if (type(expires) is not int or expires < 0
+                or not _TOKEN.fullmatch(token)
+                or not secrets.compare_digest(seed(token, roaming_access=self._roaming_access), self._seed)
                 or method not in _ALLOWED or not _ALLOWED[method].fullmatch(path)):
             raise ValueError
         return ident, expires, token, method, path, base64.b64decode(payload["body"], validate=True)
@@ -198,18 +275,35 @@ class Relay:
             return response.status, result
 
     async def _handle(self, client, item):
+        received = int(time.time())
         try:
             ident, expires, token, method, path, body = self._request(item)
         except (InvalidTag, ValueError, TypeError, KeyError, RecursionError):
             return
-        if not await asyncio.to_thread(_reserve, self._db, ident, expires):
+        # Even a stale request gets at most one encrypted error. Never put an
+        # already ancient deadline in the replay cache where it could be purged.
+        if expires > received + 90:
+            self.last_error = "请同步手机和电脑时间"
             return
-        if self._stop.is_set() or int(time.time()) > expires:
+        if not await asyncio.to_thread(_reserve, self._db, ident, max(received, expires)):
             return
-        try:
-            status, data = await self._forward(token, method, path, body)
-        except (aiohttp.ClientError, ValueError, OSError):
-            status, data = 502, '{"error":"电脑未能确认操作结果，请刷新后核对"}'.encode()
+        now = int(time.time())
+        if self._stop.is_set() or expires > now + 90:
+            return
+        if expires < max(received, now):
+            self.last_error = _EXPIRED
+            status, data = 408, json.dumps({"code": "request_expired", "error": _EXPIRED}).encode()
+        else:
+            self.last_error = ""
+            try:
+                status, data = await self._forward(token, method, path, body)
+            except _Oversized:
+                self.last_error = "本机回复过大"
+                status, data = 413, '{"error":"数据过大，请改用直连同步"}'.encode()
+            except (aiohttp.ClientError, ValueError, OSError) as exc:
+                self.last_error = ("本机证书校验失败" if isinstance(exc, aiohttp.ServerFingerprintMismatch)
+                                   else "本机服务未响应")
+                status, data = 502, '{"error":"电脑未能确认操作结果，请刷新后核对"}'.encode()
         if method == "DELETE" and 200 <= status < 300:
             self.stop()
         result = json.dumps({"status": status, "body": _encode(data)}, separators=(",", ":"))
@@ -232,6 +326,8 @@ class Relay:
                             raise
                         finally:
                             self._poll = None
+                        if self.status != "online":
+                            self.last_error = ""
                         self.status = "online"
                         if item:
                             await self._handle(client, item)
@@ -239,9 +335,10 @@ class Relay:
                         if item:
                             continue
                         delay = 3
-                    except (aiohttp.ClientError, OSError, ValueError, RecursionError, sqlite3.Error):
+                    except (aiohttp.ClientError, OSError, ValueError, RecursionError, sqlite3.Error) as exc:
                         self.status = "offline"
-                        delay, backoff = backoff, min(60, backoff * 2)
+                        self.last_error = _diagnosis(exc)
+                        delay, backoff = backoff, min(8, backoff * 2)
                     try:
                         await asyncio.wait_for(self._stop.wait(), timeout=delay)
                     except TimeoutError:

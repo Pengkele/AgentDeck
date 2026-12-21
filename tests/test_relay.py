@@ -61,6 +61,40 @@ def test_site_access_must_differ_from_owner_token(tmp_path):
         make_host(tmp_path, token=ACCESS)
 
 
+@pytest.mark.parametrize(("env", "system", "bypass_system", "selected"), [
+    ({"https": "https://env.invalid", "all": "http://all.invalid"},
+     "http://system.invalid", False, "https://env.invalid"),
+    ({"all": "http://all.invalid"}, "http://system.invalid", False, "http://all.invalid"),
+    ({"no": "internal.invalid"}, "http://system.invalid", False, "http://system.invalid"),
+    ({"no": "internal.invalid"}, "http://system.invalid", True, None),
+    ({"http": "http://http-only.invalid"}, None, False, None),
+    ({"https": "http://env.invalid", "no": ".chatgpt.site"}, "http://system.invalid", False, None),
+    ({"no": relay._SITE_HOST + ":443"}, "http://system.invalid", False, None),
+    ({"all": "https://all.invalid", "no": "*"}, "http://system.invalid", False, None),
+])
+def test_proxy_obeys_explicit_config_and_registry_exclusions(monkeypatch, env, system,
+                                                            bypass_system, selected):
+    monkeypatch.setattr(relay, "getproxies", lambda: env)
+    monkeypatch.setattr(relay, "proxy_bypass",
+                        lambda host: relay.urllib.request.proxy_bypass_environment(host, env))
+    monkeypatch.setattr(relay.urllib.request, "getproxies_registry",
+                        lambda: {"https": system}, raising=False)
+    monkeypatch.setattr(relay.urllib.request, "proxy_bypass_registry",
+                        lambda _: bypass_system, raising=False)
+    assert relay._proxy() == selected
+
+
+@pytest.mark.parametrize("proxy", [
+    "socks5://unsupported.invalid:1080", "broken", "http://proxy.invalid:90000",
+    "http://proxy.invalid:invalid", "file:///settings",
+])
+def test_bad_proxy_stops_before_network_without_direct_fallback(monkeypatch, proxy):
+    monkeypatch.setattr(relay, "proxy_bypass", lambda _: False)
+    monkeypatch.setattr(relay, "getproxies", lambda: {"https": proxy})
+    with pytest.raises(relay._ProxyError):
+        relay._proxy()
+
+
 async def test_access_random_probe_and_fixed_private_site(monkeypatch):
     sent = []
 
@@ -97,10 +131,11 @@ async def test_access_random_probe_and_fixed_private_site(monkeypatch):
     for msg in sent:
         assert hashlib.sha256(bytes.fromhex(msg["host"])).hexdigest() == msg["route"]
         assert set(msg) == {"host", "route"}
-    Response.status = 302
-    with pytest.raises(ValueError) as failure:
-        await relay.check_access(ACCESS)
-    assert ACCESS not in str(failure.value)
+    for status, expected in [(302, "拒绝"), (403, "授权"), (407, "代理"), (429, "限流"), (503, "不可用")]:
+        Response.status = status
+        with pytest.raises(ValueError, match=expected) as failure:
+            await relay.check_access(ACCESS)
+        assert ACCESS not in str(failure.value)
 
 
 async def test_expired_tampered_wrong_token_or_non_api_requests_do_not_dispatch(tmp_path, monkeypatch):
@@ -113,7 +148,8 @@ async def test_expired_tampered_wrong_token_or_non_api_requests_do_not_dispatch(
     monkeypatch.setattr(relay, "_post", fail)
     now = int(time.time())
     for changes in [
-        {"expires": now - 1}, {"expires": now + 200}, {"expires": float(now + 10)},
+        {"expires": now - 1, "token": "d" * 43}, {"expires": now - 1, "path": "/v1/remote"},
+        {"expires": now + 200}, {"expires": float(now + 10)},
         {"token": "d" * 43}, {"token": None}, {"body": "%%%"},
         {"method": "POST", "path": "/v1/pair"}, {"method": "POST", "path": "/v1/remote"},
         {"path": "/v1/remote"}, {"path": "https://example.invalid"},
@@ -129,11 +165,58 @@ async def test_expired_tampered_wrong_token_or_non_api_requests_do_not_dispatch(
     assert not (tmp_path / "relay.sqlite3").exists()
 
 
+@pytest.mark.parametrize("age", [1, 172800])
+async def test_authenticated_expiry_gets_only_one_encrypted_diagnostic(tmp_path, monkeypatch, age):
+    host = make_host(tmp_path)
+    replies = []
+    item = envelope(host, method="DELETE", path="/v1/pair", expires=int(time.time()) - age)
+
+    async def never(*_):
+        pytest.fail("Expired message was executed")
+
+    async def post(client, access, endpoint, payload):
+        assert endpoint == "reply" and set(payload) == {"host", "route", "id", "box"}
+        assert "request_expired" not in str(payload) and TOKEN not in str(payload)
+        replies.append(answer(host, payload))
+
+    monkeypatch.setattr(relay.Relay, "_forward", never)
+    monkeypatch.setattr(relay, "_post", post)
+    await host._handle(None, item)
+    await make_host(tmp_path)._handle(None, item)
+    assert len(replies) == 1 and replies[0][0] == 408
+    assert json.loads(replies[0][1]) == {"code": "request_expired", "error": host.last_error}
+    assert "时间" in host.last_error and not host._stop.is_set()
+
+
+async def test_deadline_checked_again_after_replay_reservation(tmp_path, monkeypatch):
+    host = make_host(tmp_path)
+    clock = [200]
+    replies = []
+
+    def reserve(*_):
+        clock[0] = 250
+        return True
+
+    async def post(client, access, endpoint, payload):
+        replies.append(answer(host, payload))
+
+    async def never(*_):
+        pytest.fail("Late dispatch")
+
+    monkeypatch.setattr(relay, "_post", post)
+    monkeypatch.setattr(host, "_forward", never)
+    monkeypatch.setattr(relay, "_reserve", reserve)
+    monkeypatch.setattr(relay.time, "time", lambda: clock[0])
+    await host._handle(None, envelope(host, expires=245))
+    assert replies[0][0] == 408
+
+
 @pytest.mark.parametrize(("method", "path"), [
     ("GET", "/v1/state"), ("GET", "/v1/update"), ("POST", "/v1/update"),
     ("POST", "/v1/refresh"), ("DELETE", "/v1/pair"),
     ("POST", "/v1/projects/" + "2" * 24 + "/tasks"),
     ("POST", f"/v1/tasks/{IDENT}/decision"),
+    ("GET", f"/v1/tasks/{IDENT}/team"),
     ("PUT", "/v1/projects/" + "a" * 24 + "/config"),
 ])
 def test_allowed_endpoints(tmp_path, method, path):
@@ -259,6 +342,35 @@ async def test_reconnect_and_stop_interrupts_idle_poll(tmp_path, monkeypatch):
     task = asyncio.create_task(host.run())
     await asyncio.wait_for(entered.wait(), timeout=4)
     assert attempts == ["connecting", "offline", "online"]
+    assert host.last_error == ""
     host.stop()
     await asyncio.wait_for(task, timeout=1)
     assert host.status == "offline"
+
+
+async def test_backoff_and_diagnostics_redact_exception_data(tmp_path, monkeypatch):
+    host = make_host(tmp_path)
+    delays, messages = [], []
+    errors = [TimeoutError(ACCESS), relay.ssl.SSLError(TOKEN), sqlite3.Error(ACCESS),
+              relay._SiteError(401), relay._ProxyError(TOKEN), OSError(ACCESS)]
+
+    async def poll(*_):
+        if errors:
+            raise errors.pop(0)
+        return {}
+
+    async def wait(coro, timeout):
+        coro.close()
+        delays.append(timeout)
+        messages.append(host.last_error)
+        if len(delays) == 7:
+            host.stop()
+        raise TimeoutError
+
+    monkeypatch.setattr(relay, "_post", poll)
+    monkeypatch.setattr(relay.asyncio, "wait_for", wait)
+    await host.run()
+    assert delays == [1, 2, 4, 8, 8, 8, 3]
+    assert all(ACCESS not in text and TOKEN not in text for text in messages)
+    assert all(tag in text for tag, text in zip(["超时", "证书", "记录", "授权", "代理", "连接"], messages))
+    assert messages[-1] == ""

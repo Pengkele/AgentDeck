@@ -7,6 +7,7 @@ from collections.abc import Callable
 import json
 import logging
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -16,6 +17,7 @@ from . import PROTOCOL, __version__, discovery, harness, network, updates, usage
 from .engine import Engine
 from .harness_discovery import valid_effort, valid_model
 from .identity import Identity
+from .nicknames import nickname
 from .remote import Remote
 
 
@@ -203,6 +205,24 @@ class Service:
             value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
         ))
 
+    async def team(self, request):
+        # Fetch the frozen roster only while a task is in view. Never attach up
+        # to 160 member records per task to the normal cellular heartbeat.
+        task_id = request.match_info["task"]
+        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", task_id):
+            return error("任务不存在", 404)
+        try:
+            data = self.engine.team(task_id)
+        except (KeyError, ValueError):
+            return error("任务不存在", 404)
+        for member in data["members"]:
+            member["nickname"], member["nameCategory"] = nickname(
+                task_id, member["role"], member["number"]
+            )
+        return web.json_response(data, dumps=lambda value: json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ))
+
     async def refresh(self, request):
         await self.scan()
         return web.json_response({"ok": True})
@@ -268,6 +288,7 @@ class Service:
         app.add_routes([
             web.post("/v1/pair", self.pair), web.delete("/v1/pair", self.revoke),
             web.get("/v1/state", self.state), web.post("/v1/refresh", self.refresh),
+            web.get("/v1/tasks/{task}/team", self.team, allow_head=False),
             web.put("/v1/remote", self.configure_remote),
             web.put("/v1/projects/{project}/config", self.change),
             web.post("/v1/projects/{project}/tasks", self.change),
@@ -300,6 +321,7 @@ async def run(data_dir: Path, show_pair, ready, stopping):
         request = data_dir / "pair.request"
         ips, next_probe, next_tick = [], 0, 0
         pending_pair = request.exists()
+        previous_link = None
         while True:
             now = time.monotonic()
             if stopping():
@@ -309,7 +331,17 @@ async def run(data_dir: Path, show_pair, ready, stopping):
             if request.exists():
                 request.unlink(missing_ok=True)
                 pending_pair = True
+            # A local, bounded diagnostic for unattended upgrades. Only fixed
+            # status labels may enter the watch log, never credential details.
+            link = service.remote.worker.status if service.remote.worker else "disabled"
+            if link != previous_link and link in ("disabled", "connecting", "online", "offline"):
+                windows._log(data_dir.parent, "relay " + link)
+                previous_link = link
             if now >= next_probe:
+                # Recover after pairing, a temporary vault outage or late
+                # provisioning. Explicit opt-outs survive a service restart.
+                if not service.draining and not service._upgrading:
+                    service.remote.restore()
                 try:
                     current = await asyncio.to_thread(network.addresses)
                 except (OSError, network.psutil.Error):
@@ -321,8 +353,8 @@ async def run(data_dir: Path, show_pair, ready, stopping):
                     ips = current
                     service.urls = [f"https://{ip}:{network.PORT}" for ip in ips]
                 next_probe = now + 15
-            if pending_pair and ips:
-                owner.display(service.urls)
+            if pending_pair and (ips or service.remote.worker):
+                owner.display(service.urls, roaming=service.remote.recovery())
                 pending_pair = False
             owner.expire()
             if initial.done() and not scanner and not service.draining and not service._upgrading:
