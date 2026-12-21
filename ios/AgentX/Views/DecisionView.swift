@@ -18,6 +18,9 @@ struct DecisionView: View {
                     VStack(alignment: .leading, spacing: 20) {
                         ConnectionNote()
                         heading(item)
+                        if let activity = item.activity {
+                            AgentProgress(activity: activity).axPanel()
+                        }
                         if !item.report.trimmed.isEmpty {
                             content(item.phase == "failed" ? "中断原因" : "负责人反馈", value: item.report)
                         }
@@ -32,11 +35,12 @@ struct DecisionView: View {
                                 .axPanel()
                             }
                         }
-                        if item.plan.isEmpty && item.report.isEmpty && !item.closed {
+                        if item.plan.isEmpty && item.report.isEmpty && !item.closed && item.activity == nil {
                             Label(item.status, systemImage: "clock")
                                 .foregroundStyle(AXPalette.muted)
                                 .axPanel()
                         }
+                        TaskUsagePanel(item: item)
                     }
                     .padding(18)
                 }

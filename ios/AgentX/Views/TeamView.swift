@@ -13,28 +13,11 @@ struct TeamView: View {
     }
 }
 
-private enum Role: Hashable, Identifiable {
-    case lead, supervisor(Int), executor(Int), scout
-
-    var id: Self { self }
-
-    var symbol: String {
-        switch self {
-        case .lead: return "person.badge.key"
-        case .supervisor: return "checkmark.shield"
-        case .executor: return "hammer"
-        case .scout: return "binoculars"
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .lead: return "负责人"
-        case .supervisor(let index): return "监督 \(index + 1)"
-        case .executor(let index): return "执行 \(index + 1)"
-        case .scout: return "调研员"
-        }
-    }
+private struct RoleSelection: Identifiable {
+    let id = UUID()
+    let stage: TeamStage
+    let index: Int?
+    let initial: RoleBinding
 }
 
 private extension Config {
@@ -51,23 +34,13 @@ private extension Config {
         )
     }
 
-    subscript(_ role: Role) -> RoleBinding {
-        get {
-            switch role {
-            case .lead: return lead
-            case .supervisor(let index): return supervisors[index]
-            case .executor(let index): return executors[index]
-            case .scout: return scout
-            }
+    func availableSlots(extended: Bool) -> [TeamStage: Int] {
+        var result: [TeamStage: Int] = [:]
+        for stage in TeamStage.allCases {
+            let remaining = stage.limit(extended: extended) - self[stage].count
+            if remaining > 0 { result[stage] = remaining }
         }
-        set {
-            switch role {
-            case .lead: lead = newValue
-            case .supervisor(let index): supervisors[index] = newValue
-            case .executor(let index): executors[index] = newValue
-            case .scout: scout = newValue
-            }
-        }
+        return result
     }
 }
 
@@ -79,7 +52,8 @@ private struct TeamEditor: View {
     @State private var original: Config?
     @State private var config: Config
     @State private var minutes: String
-    @State private var editing: Role?
+    @State private var editing: RoleSelection?
+    @State private var expanded: TeamStage?
     @State private var error: String?
     @State private var busy = false
 
@@ -93,10 +67,16 @@ private struct TeamEditor: View {
     }
 
     private var validDuration: Bool { (1...1440).contains(Int(minutes) ?? 0) }
+    private var extended: Bool { (state.teamVersion ?? 1) >= 2 }
     private var canSave: Bool {
-        let members = [config.lead, config.scout] + config.supervisors + config.executors
-        return !busy && store.canWrite && validDuration && project.config == original
-            && members.allSatisfy { state.harness($0.harness)?.canRun == true }
+        guard !busy, store.canWrite, validDuration, project.config == original else { return false }
+        for stage in TeamStage.allCases {
+            let members = config[stage]
+            guard (stage == .acceptor || !members.isEmpty),
+                  members.count <= stage.limit(extended: extended),
+                  members.allSatisfy({ state.harness($0.harness)?.canRun == true }) else { return false }
+        }
+        return true
     }
 
     var body: some View {
@@ -116,6 +96,7 @@ private struct TeamEditor: View {
                         original = project.config
                         config = Config.initial(for: project, state: state)
                         minutes = String(config.minutes)
+                        expanded = nil
                     }
                 } header: { Text("其他设备已更新团队") }
             }
@@ -158,8 +139,17 @@ private struct TeamEditor: View {
             }
         }
         .sheet(item: $editing) { role in
-            RoleEditor(role: role, initial: config[role], state: state) { member in
-                config[role] = member
+            RoleEditor(role: role, state: state, slots: config.availableSlots(extended: extended)) { stage, member, count in
+                var group = config[stage]
+                if let index = role.index {
+                    guard group.indices.contains(index) else { return }
+                    group[index] = member
+                } else {
+                    guard count > 0, count + group.count <= stage.limit(extended: extended) else { return }
+                    group.append(contentsOf: Array(repeating: member, count: count))
+                    expanded = group.count > 1 ? stage : nil
+                }
+                config[stage] = group
             }
         }
         .axError($error)
@@ -167,42 +157,26 @@ private struct TeamEditor: View {
 
     private var members: some View {
         Section {
-            row(.lead)
-            ForEach(config.supervisors.indices, id: \.self) { index in
-                row(.supervisor(index))
-                    .swipeActions {
-                        if config.supervisors.count > 1 {
-                            Button("移除", role: .destructive) { config.supervisors.remove(at: index) }
-                        }
-                    }
-            }
-            ForEach(config.executors.indices, id: \.self) { index in
-                row(.executor(index))
-                    .swipeActions {
-                        if config.executors.count > 1 {
-                            Button("移除", role: .destructive) { config.executors.remove(at: index) }
-                        }
-                    }
-            }
-            Menu {
-                Button("添加监督") {
-                    config.supervisors.append(config.supervisors.last ?? config.lead)
-                }.disabled(config.supervisors.count >= 4)
-                Button("添加执行") {
-                    config.executors.append(config.executors.last ?? config.lead)
-                }.disabled(config.executors.count >= 8)
-                if config.supervisors.count > 1 {
-                    Button("移除最后一名监督", role: .destructive) { config.supervisors.removeLast() }
+            roster(.lead)
+            roster(.supervisor)
+            roster(.executor)
+            if extended {
+                roster(.acceptor)
+                roster(.scout)
+                let available = config.availableSlots(extended: true)
+                Button {
+                    let preferred: [TeamStage] = [.executor, .supervisor, .acceptor, .scout, .lead]
+                    guard let stage = preferred.first(where: { available[$0] != nil }) else { return }
+                    editing = RoleSelection(stage: stage, index: nil, initial: config.lead.toolSettings)
+                } label: {
+                    Label("添加自定义岗位", systemImage: "person.badge.plus")
                 }
-                if config.executors.count > 1 {
-                    Button("移除最后一名执行", role: .destructive) { config.executors.removeLast() }
-                }
-            } label: {
-                Label("调整人数", systemImage: "person.2")
+                .disabled(available.isEmpty)
             }
         } header: {
             Text(project.name).textCase(nil)
         } footer: {
+            if !extended { Text("升级 Windows 服务后可设置独立验收和自定义岗位。") }
             if state.tasks.contains(where: { $0.projectId == project.id && !$0.closed }) {
                 Text("变更将在下一轮生效。")
             }
@@ -219,7 +193,7 @@ private struct TeamEditor: View {
             if config.schedule.unit != "off" {
                 Stepper(config.schedule.summary, value: $config.schedule.every, in: 1...99)
             }
-            row(.scout)
+            if !extended { roster(.scout) }
         } header: {
             Text("前沿调研")
         } footer: {
@@ -229,37 +203,19 @@ private struct TeamEditor: View {
         }
     }
 
-    private func row(_ role: Role) -> some View {
-        let member = config[role]
-        let tool = state.harness(member.harness)
-        let model = member.model.isEmpty ? "默认模型" : member.model
-        let details = member.effort.isEmpty ? model : "\(model) · \(effortName(member.effort))"
-        return Button { editing = role } label: {
-            HStack(spacing: 12) {
-                AXSymbol(name: role.symbol)
-                Text(role.title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AXPalette.ink)
-                    .layoutPriority(1)
-                Spacer(minLength: 1)
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(tool?.name ?? "未选择")
-                        .font(.subheadline.weight(.medium))
-                    if tool?.canRun == true {
-                        Text(details).font(.caption).foregroundStyle(AXPalette.muted)
-                    } else {
-                        Text("不可用").font(.caption).foregroundStyle(AXPalette.danger)
-                    }
-                }
-                .lineLimit(2)
-                .multilineTextAlignment(.trailing)
-                .truncationMode(.middle)
-                Image(systemName: "chevron.right")
-                    .font(.caption2.bold())
-                    .foregroundStyle(AXPalette.muted)
+    private func roster(_ stage: TeamStage) -> some View {
+        let fallback = stage == .acceptor ? config.supervisors.first ?? config.lead : config.lead
+        return TeamRoster(
+            stage: stage, state: state, limit: stage.limit(extended: extended), fallback: fallback,
+            members: Binding(get: { config[stage] }, set: { config[stage] = $0 }),
+            expanded: $expanded
+        ) { index in
+            let group = config[stage]
+            if group.indices.contains(index) {
+                editing = RoleSelection(stage: stage, index: index, initial: group[index])
+            } else if stage == .acceptor && group.isEmpty {
+                editing = RoleSelection(stage: stage, index: nil, initial: fallback.toolSettings)
             }
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
         }
     }
 
@@ -277,7 +233,7 @@ private struct TeamEditor: View {
     }
 }
 
-private func effortName(_ value: String) -> String {
+func effortName(_ value: String) -> String {
     switch value {
     case "": return "跟随默认"
     case "none": return "关闭"
@@ -295,19 +251,59 @@ private func effortName(_ value: String) -> String {
 
 private struct RoleEditor: View {
     @Environment(\.dismiss) private var dismiss
-    let role: Role
+    let role: RoleSelection
     let state: Snapshot
-    let apply: (RoleBinding) -> Void
+    let slots: [TeamStage: Int]
+    let apply: (TeamStage, RoleBinding, Int) -> Void
     @State private var member: RoleBinding
     @State private var custom: Bool
+    @State private var stage: TeamStage
+    @State private var copies = 1
+    @State private var title: String
+    @State private var instructions: String
 
-    init(role: Role, initial: RoleBinding, state: Snapshot, apply: @escaping (RoleBinding) -> Void) {
+    init(role: RoleSelection, state: Snapshot, slots: [TeamStage: Int],
+         apply: @escaping (TeamStage, RoleBinding, Int) -> Void) {
         self.role = role
         self.state = state
+        self.slots = slots
         self.apply = apply
+        let initial = role.initial
+        _stage = State(initialValue: role.stage)
+        _title = State(initialValue: initial.title ?? "")
+        _instructions = State(initialValue: initial.instructions ?? "")
         _member = State(initialValue: initial)
         let known = state.harness(initial.harness)?.models.contains { $0.id == initial.model }
         _custom = State(initialValue: !initial.model.isEmpty && known != true)
+    }
+
+    private var extended: Bool { (state.teamVersion ?? 1) >= 2 }
+    private var adding: Bool { role.index == nil }
+    private var capacity: Int { max(1, slots[stage] ?? 1) }
+    private var validTitle: Bool {
+        validText(title, limit: 40, multiline: false)
+    }
+    private var validInstructions: Bool {
+        validText(instructions, limit: 1000, multiline: true)
+    }
+    private func validText(_ text: String, limit: Int, multiline: Bool) -> Bool {
+        // Match the server's code-point count and single-line printable rule.
+        guard text.unicodeScalars.count <= limit else { return false }
+        return text.unicodeScalars.allSatisfy { scalar in
+            if scalar == " " { return true }
+            if multiline && (scalar == "\r" || scalar == "\n" || scalar == "\t") { return true }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .surrogate, .privateUse, .unassigned,
+                 .spaceSeparator, .lineSeparator, .paragraphSeparator:
+                return false
+            default: return true
+            }
+        }
+    }
+    private var canApply: Bool {
+        guard tool?.canRun == true, validName else { return false }
+        guard extended else { return !adding }
+        return validTitle && validInstructions && (!adding || copies <= (slots[stage] ?? 0))
     }
 
     private var tool: Harness? { state.harness(member.harness) }
@@ -334,11 +330,14 @@ private struct RoleEditor: View {
     var body: some View {
         NavigationStack {
             Form {
+                if extended { responsibilities }
                 Section("电脑上的工具") {
                     ForEach(state.harnesses) { harness in
                         Button {
                             guard harness.id != member.harness else { return }
-                            member = RoleBinding(harness: harness.id, model: "", effort: "")
+                            member.harness = harness.id
+                            member.model = ""
+                            member.effort = ""
                             custom = false
                         } label: {
                             HStack {
@@ -392,7 +391,8 @@ private struct RoleEditor: View {
                 }
             }
             .axPage()
-            .navigationTitle(role.title)
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle(adding ? "添加岗位" : stage.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -401,11 +401,47 @@ private struct RoleEditor: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
                         if !choices.contains(member.effort) { member.effort = "" }
-                        apply(member)
+                        if extended {
+                            member.title = title.trimmed.isEmpty ? nil : title.trimmed
+                            member.instructions = instructions.trimmed.isEmpty ? nil : instructions.trimmed
+                        }
+                        apply(stage, member, adding ? copies : 1)
                         dismiss()
                     }
-                    .disabled(tool?.canRun != true || !validName)
+                    .disabled(!canApply)
                 }
+            }
+        }
+    }
+
+    private var responsibilities: some View {
+        Section {
+            if adding {
+                Picker("参与阶段", selection: $stage) {
+                    ForEach(TeamStage.allCases) { option in
+                        Text(option.phase).tag(option).disabled(slots[option] == nil)
+                    }
+                }
+                .onChange(of: stage) { copies = 1 }
+                Picker("人数", selection: $copies) {
+                    ForEach(1...capacity, id: \.self) { count in
+                        Text("\(count) 人").tag(count)
+                    }
+                }
+            }
+            TextField("岗位名称（默认\(stage.title)）", text: $title)
+                .autocorrectionDisabled()
+            TextField("工作说明（选填）", text: $instructions, axis: .vertical)
+                .lineLimit(2...8)
+        } footer: {
+            if !validTitle {
+                Text("岗位名最多 40 个字符，请移除换行和控制字符。")
+                    .foregroundStyle(AXPalette.danger)
+            } else if !validInstructions {
+                Text("工作说明最多 1000 个字符，可换行或使用制表符。")
+                    .foregroundStyle(AXPalette.danger)
+            } else {
+                Text(stage.scope)
             }
         }
     }

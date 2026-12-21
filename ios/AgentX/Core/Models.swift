@@ -13,6 +13,29 @@ struct Snapshot: Codable, Hashable, Sendable {
     var tasks: [WorkItem]
     var usage: [Usage]
     var urls: [String]? = nil
+    var teamVersion: Int? = nil
+    var remote: RemoteState? = nil
+}
+
+struct RemoteState: Codable, Hashable, Sendable {
+    var enabled: Bool
+    var status: String
+    var provisioned: Bool? = nil
+}
+
+enum ConnectionMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case automatic = "auto"
+    case local
+    case relay
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .automatic: return "自动"
+        case .local: return "仅本地"
+        case .relay: return "仅中继"
+        }
+    }
 }
 
 struct Harness: Codable, Hashable, Identifiable, Sendable {
@@ -47,12 +70,46 @@ struct Config: Codable, Hashable, Sendable {
     var scout: RoleBinding
     var minutes: Int
     var schedule: Schedule
+    var coLeads: [RoleBinding]? = nil
+    var additionalScouts: [RoleBinding]? = nil
+    var acceptors: [RoleBinding]? = nil
+
+    // Windows 2.0 accepts exactly the original six team keys and three role
+    // keys. Empty extension fields are harmless, but never drop an actual
+    // responsibility or team member because a host was rolled back.
+    func encoded(for teamVersion: Int?) throws -> Data {
+        if (teamVersion ?? 1) >= 2 {
+            var team = self
+            team.coLeads = coLeads ?? []
+            team.additionalScouts = additionalScouts ?? []
+            team.acceptors = acceptors ?? []
+            return try JSONEncoder().encode(team)
+        }
+        let legacyMembers = [lead, scout] + supervisors + executors
+        let extended = [coLeads, additionalScouts, acceptors].contains { $0?.isEmpty == false }
+        guard !extended, !legacyMembers.contains(where: { member in
+            [member.title, member.instructions].contains {
+                $0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            }
+        }) else {
+            throw AgentError.message("请先升级 Windows 服务，再保存自定义团队。")
+        }
+        func legacy(_ member: RoleBinding) -> RoleBinding {
+            RoleBinding(harness: member.harness, model: member.model, effort: member.effort)
+        }
+        let team = Config(lead: legacy(lead), supervisors: supervisors.map(legacy),
+                          executors: executors.map(legacy), scout: legacy(scout),
+                          minutes: minutes, schedule: schedule)
+        return try JSONEncoder().encode(team)
+    }
 }
 
 struct RoleBinding: Codable, Hashable, Sendable {
     var harness: String
     var model: String
     var effort: String
+    var title: String? = nil
+    var instructions: String? = nil
 }
 
 struct Schedule: Codable, Hashable, Sendable {
@@ -71,6 +128,56 @@ struct WorkItem: Codable, Hashable, Identifiable, Sendable {
     var updatedAt: Int
     var createdAt: Int
     var round: Int
+    var activity: TaskActivity? = nil
+    var tokens: Int? = nil
+    var tokenBreakdown: [TaskTokenUsage]? = nil
+}
+
+struct TaskTokenUsage: Codable, Hashable, Sendable {
+    var role: String
+    var number: Int
+    var harness: String
+    var model: String
+    var tokens: Int
+    var calls: Int
+}
+
+struct TaskActivity: Codable, Hashable, Sendable {
+    var role: String
+    var number: Int
+    var count: Int
+    var title: String
+    var harness: String
+    var step: String
+    var round: Int
+    var startedAt: Int
+
+    var roleLabel: String {
+        switch role {
+        case "lead": return number > 1 ? "协同负责人" : "负责人"
+        case "scout": return "调研"
+        case "supervisor": return "监督"
+        case "executor": return "执行"
+        case "acceptor": return "验收"
+        default: return "成员"
+        }
+    }
+
+    var stepLabel: String {
+        switch step {
+        case "survey": return "前沿调研"
+        case "synthesize": return "汇总方向"
+        case "screen": return "评估立项"
+        case "draft": return "制定方案"
+        case "review": return "审核方案"
+        case "execute": return "执行方案"
+        case "resolve": return "协调问题"
+        case "verify": return "测试验收"
+        case "rework": return "安排返工"
+        case "report": return "总结反馈"
+        default: return "处理中"
+        }
+    }
 }
 
 struct Usage: Codable, Hashable, Identifiable, Sendable {

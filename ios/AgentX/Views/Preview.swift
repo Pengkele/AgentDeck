@@ -17,16 +17,30 @@ enum AgentXPreview {
         let lead = RoleBinding(harness: "codex", model: "", effort: "high")
         let supervisor = RoleBinding(harness: "agy", model: "", effort: "high")
         let api = RoleBinding(harness: "claude", model: "deepseek-v4", effort: "medium")
-        let team = Config(
+        let legacy = ProcessInfo.processInfo.arguments.contains("-LegacyTeam")
+        let classicTeam = Config(
             lead: lead, supervisors: [supervisor], executors: [api, lead], scout: supervisor,
             minutes: 120, schedule: Schedule(unit: "week", every: 1)
         )
+        var team = classicTeam
+        if !legacy {
+            team.lead.title = "项目统筹"
+            team.coLeads = [role(api, "架构设计", "评估方案对已有项目的影响。")]
+            team.executors = [
+                role(api, "数据回放", "优化长时段数据的分块读取。"),
+                role(lead, "缓存优化", "限定预取缓存的内存峰值。"),
+                role(lead, "界面开发", "拖动时间轴时保留关键标记。")
+            ]
+            team.acceptors = [role(supervisor, "回归测试", "按验收标准复核改动和证据。")]
+            team.scout.title = "前沿跟踪"
+            team.additionalScouts = [role(lead, "体验研究", "检查现有操作流程，提出改进建议。")]
+        }
         let names = ["MAGIX", "Viewer", "Atlas", "Studio"]
         let projects = names.enumerated().map { index, name in
             Project(
                 id: name.lowercased(), name: name, path: "D:\\Projects\\\(name)",
                 harnesses: index == 0 ? ids : [ids[index - 1]],
-                updatedAt: now - index * 30, config: index == 3 ? nil : team
+                updatedAt: now - index * 30, config: index == 3 ? nil : (index == 0 ? team : classicTeam)
             )
         }
         let tools = [
@@ -48,7 +62,11 @@ enum AgentXPreview {
                 验收标准
                 拖动响应低于 100 毫秒，导出结果与原版一致。
                 """,
-                report: "", revision: 4, updatedAt: now - 220, createdAt: now - 500, round: 1
+                report: "", revision: 4, updatedAt: now - 220, createdAt: now - 500, round: 1,
+                tokens: 27430, tokenBreakdown: [
+                    TaskTokenUsage(role: "lead", number: 1, harness: "codex", model: "", tokens: 20210, calls: 2),
+                    TaskTokenUsage(role: "supervisor", number: 1, harness: "agy", model: "", tokens: 7220, calls: 1)
+                ]
             ),
             WorkItem(
                 id: "result", projectId: "viewer", goal: "恢复上次关闭时的窗口布局",
@@ -59,7 +77,10 @@ enum AgentXPreview {
             WorkItem(
                 id: "working", projectId: "atlas", goal: "优化项目索引更新速度",
                 phase: "verifying", plan: "只索引发生变更的文件。", report: "",
-                revision: 5, updatedAt: now - 3600, createdAt: now - 5400, round: 1
+                revision: 5, updatedAt: now - 3600, createdAt: now - 5400, round: 1,
+                activity: TaskActivity(role: "acceptor", number: 2, count: 3, title: "性能验收",
+                                       harness: "codex", step: "verify", round: 1, startedAt: now - 90),
+                tokens: 18635
             )
         ]
         let usage = [
@@ -72,12 +93,21 @@ enum AgentXPreview {
             Usage(harness: "agy", label: "5 小时", usedPercent: 17, resetsAt: now + 8100,
                   tokens: nil, cost: nil, detail: "Gemini")
         ]
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
         return [Snapshot(
             deviceId: "00000000-0000-4000-8000-000000000000",
-            name: "Studio PC", version: version, protocolVersion: 1,
-            updatedAt: now, harnesses: tools, projects: projects, tasks: work, usage: usage
+            name: "Studio PC", version: legacy ? "2.0.0" : version, protocolVersion: 1,
+            updatedAt: now, harnesses: tools, projects: projects, tasks: work, usage: usage,
+            teamVersion: legacy ? nil : 2,
+            remote: legacy ? nil : RemoteState(enabled: false, status: "disabled", provisioned: true)
         )]
+    }
+
+    private static func role(_ base: RoleBinding, _ title: String, _ instructions: String) -> RoleBinding {
+        var member = base
+        member.title = title
+        member.instructions = instructions
+        return member
     }
 
     private static func tool(_ id: String, _ name: String, _ auth: String, _ model: String) -> Harness {

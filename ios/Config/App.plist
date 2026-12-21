@@ -14,7 +14,7 @@
     <key>CFBundleURLTypes</key>
     <array><dict>
         <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-        <key>CFBundleURLSchemes</key><array><string>agentx</string></array>
+        <key>CFBundleURLSchemes</key><array><string>agentx</string><string>agentx-voice</string></array>
     </dict></array>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>UILaunchScreen</key><dict/>
@@ -30,6 +30,10 @@
     </array>
     <key>NSCameraUsageDescription</key>
     <string>扫描电脑的配对二维码，将这台 iPhone 连接到 AgentX。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>点击听写时使用麦克风，将口述内容转成可编辑的任务草稿。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>将口述内容转成文字。优先在本机识别，不支持时会由 Apple 的语音服务处理音频。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>查找已配对的电脑，接收项目、用量和任务反馈。</string>
     <key>NSBonjourServices</key><array><string>_agentx._tcp</string></array>

@@ -4,6 +4,10 @@ import Security
 struct DeviceCredential: Codable, Hashable, Sendable {
     var device: PairedDevice
     let token: String
+    // Only the Keychain contains these values. Older records decode as
+    // automatic mode with direct connections until a relay is configured.
+    var relayAccess: String? = nil
+    var mode: ConnectionMode? = nil
 }
 
 enum DeviceStorage {

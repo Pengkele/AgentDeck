@@ -1,12 +1,28 @@
 import Foundation
 
-// Only aggregate counters and usage belong in the shared container.
-// No pairing details, task text or file paths cross the extension boundary.
+// Only counters and short display labels cross the extension boundary.
+// Never add pairing secrets, task text, model responses, paths or prompts.
 struct WidgetUsage: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let name: String
     let detail: String
     let remaining: Double?
+    var tokens: Int? = nil
+    var cost: Double? = nil
+}
+
+struct WidgetActivity: Codable, Hashable, Sendable {
+    let project: String
+    let phase: String
+    let role: String
+    let number: Int
+    let count: Int
+    let title: String
+    let harness: String
+    let step: String
+    let round: Int
+    let startedAt: Int
+    var tokens: Int? = nil
 }
 
 struct WidgetSnapshot: Codable, Hashable, Sendable {
@@ -15,6 +31,8 @@ struct WidgetSnapshot: Codable, Hashable, Sendable {
     let decisions: Int
     let running: Int
     let usage: [WidgetUsage]
+    // Additive fields keep snapshots written by earlier builds decodable.
+    var activity: WidgetActivity? = nil
 
     private static var url: URL? {
         #if SHARED_WIDGETS

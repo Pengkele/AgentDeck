@@ -115,11 +115,18 @@ struct WorkCard: View {
                     .foregroundStyle(AXPalette.ink)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
+                if let activity = item.activity {
+                    AgentProgress(activity: activity)
+                }
                 HStack(spacing: 8) {
                     Text("第 \(item.round) 轮")
                     Text("·")
                     Text(item.date, format: .dateTime.month().day().hour().minute())
                     Spacer(minLength: 0)
+                    if let tokens = item.tokens {
+                        Text("\(tokens.formatted(.number.notation(.compactName))) Token")
+                            .lineLimit(1).monospacedDigit()
+                    }
                     Image(systemName: "chevron.right")
                         .fontWeight(.semibold)
                         .accessibilityHidden(true)

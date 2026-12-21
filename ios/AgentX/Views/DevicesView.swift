@@ -72,7 +72,8 @@ struct DevicesView: View {
                 }
             }
             Spacer(minLength: 0)
-            StatusPill(online ? "在线" : "离线", color: online ? AXPalette.success : AXPalette.caution)
+            StatusPill(online ? (store.activeRoute(device.id) == .relay ? "中继" : "在线") : "离线",
+                       color: online ? AXPalette.success : AXPalette.caution)
                 .layoutPriority(1)
         }
         .padding(.vertical, 6)
@@ -133,7 +134,7 @@ private struct NotificationPreference: View {
     }
 }
 
-private struct DeviceView: View {
+struct DeviceView: View {
     @EnvironmentObject private var store: AgentStore
     @Environment(\.dismiss) private var dismiss
     let device: PairedDevice
@@ -148,7 +149,8 @@ private struct DeviceView: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("连接状态", value: online ? "在线" : "离线")
+                LabeledContent("连接状态", value: online
+                    ? (store.activeRoute(device.id) == .relay ? "加密中继" : "本地直连") : "离线")
                 if let date = store.lastSync[device.id] {
                     LabeledContent("上次同步", value: date.formatted(date: .abbreviated, time: .shortened))
                 }
@@ -165,6 +167,9 @@ private struct DeviceView: View {
                 }
             } footer: {
                 if let message = store.errors[device.id] { Text(message) }
+            }
+            if snapshot?.remote != nil || store.hasRelay(device.id) {
+                RelaySettings(id: device.id)
             }
             if let snapshot {
                 ServiceVersion(snapshot: snapshot)

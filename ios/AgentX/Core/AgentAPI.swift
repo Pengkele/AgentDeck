@@ -11,7 +11,7 @@ enum AgentError: LocalizedError {
         switch self {
         case .invalidCode: return "请扫描 Windows 服务显示的配对码。"
         case .identity: return "电脑身份验证失败，请核对配对码。"
-        case .offline: return "暂时连不上电脑，请检查网络和本地网络权限。"
+        case .offline: return "暂时无法连接电脑，请检查网络和 Windows 服务。"
         case .incompatible: return "服务协议版本不兼容，请更新 AgentX。"
         case .noDevice: return "请先连接电脑。"
         case .credentials: return "无法访问设备凭据，请解锁 iPhone 后再试。"
@@ -138,6 +138,33 @@ struct AgentAPI: Sendable {
             (first == 192 && second == 168) || (first == 100 && (64...127).contains(second))
     }
 
+    static func timeout(for path: String, method: String) -> TimeInterval {
+        switch path {
+        case "/v1/update": return method == "POST" ? 195 : 16
+        case "/v1/refresh": return 40
+        case "/v1/remote": return 22
+        default: return 10
+        }
+    }
+
+    // Reserved to already validated, pinned private endpoints. Do not reuse
+    // this configuration for a relay: its HTTPS session uses system proxies.
+    static func directConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [
+            "HTTPEnable": false, "HTTPSEnable": false, "SOCKSEnable": false,
+            "ProxyAutoConfigEnable": false, "ProxyAutoDiscoveryEnable": false
+        ]
+        configuration.urlCredentialStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout + 2
+        return configuration
+    }
+
     func request(
         _ path: String, method: String = "GET", token: String? = nil, body: Data? = nil
     ) async throws -> Data {
@@ -147,20 +174,9 @@ struct AgentAPI: Sendable {
                   (97...122).contains(ascii) || [45, 47, 95].contains(ascii)
               }),
               let url = URL(string: baseURL + path) else { throw AgentError.invalidResponse }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCredentialStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.urlCache = nil
-        configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
-        let timeout: TimeInterval
-        switch path {
-        case "/v1/update": timeout = method == "POST" ? 195 : 16
-        case "/v1/refresh": timeout = 40
-        default: timeout = 10
-        }
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = timeout + 2
+        try Task.checkCancellation()
+        let timeout = Self.timeout(for: path, method: method)
+        let configuration = Self.directConfiguration(timeout: timeout)
         let session = URLSession(
             configuration: configuration,
             delegate: DeviceTrust(host: host, fingerprint: fingerprint), delegateQueue: nil
@@ -193,6 +209,42 @@ struct AgentAPI: Sendable {
             throw AgentError.rejected(http.statusCode, failure?.error ?? "")
         }
         return data
+    }
+
+    static func preferred(_ entry: DeviceCredential) throws -> Self {
+        guard let first = entry.device.urls.first else { throw AgentError.invalidCode }
+        return try Self(baseURL: first, fingerprint: entry.device.fingerprint)
+    }
+
+    // Re-resolve the paired Bonjour identity only after the saved private
+    // routes fail. Never try a second route when an authenticated PC rejected
+    // this token. A redirected or invalid response isn't a successful probe.
+    static func localState(_ entry: DeviceCredential, connected: Bool) async throws -> (AgentAPI, Data) {
+        let first = try preferred(entry)
+        let device = entry.device
+        let multiRoute = !connected && device.urls.count > 1
+        do {
+            let api: AgentAPI
+            if multiRoute {
+                api = try await reachable(urls: device.urls, pin: device.fingerprint)
+            } else {
+                api = first
+            }
+            return (api, try await api.request("/v1/state", token: entry.token))
+        } catch let error as AgentError {
+            try Task.checkCancellation()
+            switch error {
+            case .offline, .identity: break
+            default: throw error
+            }
+            var urls: Set<String> = multiRoute ? [] : Set(device.urls.dropFirst())
+            if let local = await BonjourLookup().endpoint(for: device.id) { urls.insert(local) }
+            try Task.checkCancellation()
+            urls.remove(first.baseURL)
+            guard !urls.isEmpty else { throw error }
+            let api = try await reachable(urls: Array(urls), pin: device.fingerprint)
+            return (api, try await api.request("/v1/state", token: entry.token))
+        }
     }
 
     // Probe without credentials. Only one winner gets the one-time pairing

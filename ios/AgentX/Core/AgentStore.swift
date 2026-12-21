@@ -15,10 +15,13 @@ final class AgentStore: ObservableObject {
     @Published var notificationRoute: NotificationRoute?
     @Published private var reads: [String: UUID] = [:]
     @Published private var writes: Set<String> = []
-    private var credentials: [String: DeviceCredential] = [:]
+    @Published private var credentials: [String: DeviceCredential] = [:]
+    @Published private var connections: [String: DeviceConnection] = [:]
+    private var inFlight: [String: Task<DeviceConnection.Reading, Error>] = [:]
     private var foreground: Task<Void, Never>?
     private var polls: [String: Task<Void, Never>] = [:]
     private var network: NWPathMonitor?
+    private var nextLocalProbe: [String: Date] = [:]
     private var lastPersisted: [String: Date] = [:]
     private let demo: Bool
     private var unlocked = false
@@ -33,6 +36,30 @@ final class AgentStore: ObservableObject {
         return reads[selectedID] != nil || writes.contains(selectedID)
     }
     var canWrite: Bool { isOnline && snapshot?.protocolVersion == 1 }
+
+    func connectionMode(_ id: String) -> ConnectionMode { credentials[id]?.mode ?? .automatic }
+
+    func activeRoute(_ id: String) -> ConnectionMode? {
+        guard onlineIDs.contains(id) else { return nil }
+        return connections[id]?.mode ?? (demo ? .local : nil)
+    }
+
+    func hasRelay(_ id: String) -> Bool {
+        if demo { return snapshots[id]?.remote?.enabled == true }
+        guard let entry = credentials[id], let value = entry.relayAccess, value != entry.token else {
+            return false
+        }
+        return DeviceConnection.validAccess(value)
+    }
+
+    private var reusableAccess: String? {
+        for device in devices where hasRelay(device.id) {
+            if let value = credentials[device.id]?.relayAccess { return value }
+        }
+        return nil
+    }
+
+    var canReuseRelay: Bool { reusableAccess != nil }
 
     init() {
         demo = false
@@ -93,6 +120,7 @@ final class AgentStore: ObservableObject {
             Task { @MainActor in
                 guard let self, let monitor, self.network === monitor else { return }
                 if path.status == .satisfied {
+                    self.nextLocalProbe.removeAll()
                     self.pollDevices()
                 } else {
                     self.onlineIDs.removeAll()
@@ -204,6 +232,7 @@ final class AgentStore: ObservableObject {
             throw error
         }
         credentials[id] = saved
+        connections[id] = nil
         devices.removeAll { $0.id == id }
         devices.append(phone)
         selectedID = id
@@ -213,13 +242,82 @@ final class AgentStore: ObservableObject {
         Task { await AgentAlerts.askPermission() }
     }
 
+    // The preference is a local choice. Even an unreachable service must not
+    // prevent switching back from relay-only to direct or automatic.
+    func setConnectionMode(_ mode: ConnectionMode, for id: String) async throws {
+        guard var current = credentials[id] else { throw AgentError.noDevice }
+        guard !writes.contains(id) else { throw AgentError.message("上次操作仍在进行中。") }
+        guard mode != .relay || hasRelay(id) else {
+            throw AgentError.message("请先在本地连接时设置中继。")
+        }
+        current.mode = mode
+        try DeviceStorage.save(current)
+        credentials[id] = current
+        stopRead(id)
+        connections[id] = nil
+        onlineIDs.remove(id)
+        errors[id] = nil
+        try await fetch(id)
+    }
+
+    func configureRelay(_ access: String, for id: String) async throws {
+        struct Receipt: Decodable { let enabled: Bool; let access: String? }
+        guard var current = credentials[id] else { throw AgentError.noDevice }
+        var code = access.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Explicit user action only. A new pairing never copies an access code
+        // from a different computer without the owner choosing this option.
+        if code == "reuse" {
+            guard let shared = reusableAccess else {
+                throw AgentError.message("没有可复用的中继接入码。")
+            }
+            code = shared
+        }
+        guard code != current.token,
+              access.isEmpty || code == "automatic" || DeviceConnection.validAccess(code) else {
+            throw AgentError.message("中继接入码格式不正确。")
+        }
+        try lock(id)
+        defer { writes.remove(id) }
+        // Provisioning is always an explicit pinned *direct* transaction.
+        // Resolve the route before the single PUT, even when relay-only is set.
+        let (api, data) = try await AgentAPI.localState(current, connected: activeRoute(id) == .local)
+        let direct = try Self.decodeSnapshot(data, expectedID: id)
+        guard direct.protocolVersion == 1, direct.remote != nil else {
+            throw AgentError.message("请先升级 Windows 服务，再设置中继。")
+        }
+        let body = try JSONEncoder().encode(["access": code])
+        let response = try await api.request("/v1/remote", method: "PUT", token: current.token, body: body)
+        guard let receipt = try? JSONDecoder().decode(Receipt.self, from: response),
+              receipt.enabled == !code.isEmpty else { throw AgentError.invalidResponse }
+        if receipt.enabled {
+            guard let value = receipt.access, value != current.token, DeviceConnection.validAccess(value),
+                  code == "automatic" || value == code
+            else { throw AgentError.invalidResponse }
+            current.relayAccess = value
+        } else {
+            current.relayAccess = nil
+            if current.mode == .relay { current.mode = .automatic }
+        }
+        current.device.urls = Self.routes(via: api, advertised: direct.urls, saved: current.device.urls)
+        try DeviceStorage.save(current)
+        credentials[id] = current
+        if let index = devices.firstIndex(where: { $0.id == id }) { devices[index] = current.device }
+        connections[id] = nil
+        onlineIDs.remove(id)
+        try? await fetch(id, afterWrite: true)
+    }
+
+    private func channel(_ id: String) throws -> DeviceConnection {
+        guard onlineIDs.contains(id), let connection = connections[id] else { throw AgentError.offline }
+        return connection
+    }
+
     func unpair(_ id: String) async throws {
         guard let current = credentials[id] else { throw AgentError.noDevice }
         try lock(id)
         defer { writes.remove(id) }
-        let api = try endpoint(current)
         do {
-            _ = try await api.request("/v1/pair", method: "DELETE", token: current.token)
+            _ = try await channel(id).request("/v1/pair", for: current, method: "DELETE")
         } catch AgentError.rejected(401, _) {
             // The server already revoked the token.
         }
@@ -235,9 +333,10 @@ final class AgentStore: ObservableObject {
         try DeviceStorage.remove(id)
         UserDefaults.standard.removeObject(forKey: updateKey(id))
         AgentAlerts.remove(deviceID: id, tasks: snapshots[id]?.tasks ?? [])
-        polls.removeValue(forKey: id)?.cancel()
-        reads[id] = nil
+        stopRead(id)
         credentials[id] = nil
+        connections[id] = nil
+        nextLocalProbe[id] = nil
         devices.removeAll { $0.id == id }
         onlineIDs.remove(id)
         snapshots[id] = nil
@@ -267,7 +366,7 @@ final class AgentStore: ObservableObject {
     func save(_ config: Config, projectID: String) async throws {
         let id = try projectDevice(projectID)
         try await change(id, path: "/v1/projects/\(projectID)/config", method: "PUT",
-                         body: JSONEncoder().encode(config))
+                         body: config.encoded(for: snapshots[id]?.teamVersion))
     }
 
     func create(goal: String, projectID: String) async throws {
@@ -285,7 +384,7 @@ final class AgentStore: ObservableObject {
 
     func checkUpdate(_ id: String) async throws -> ServiceUpdate {
         guard let current = credentials[id] else { throw AgentError.noDevice }
-        let data = try await endpoint(current).request("/v1/update", token: current.token)
+        let data = try await channel(id).request("/v1/update", for: current)
         guard credentials[id]?.token == current.token,
               let update = try? JSONDecoder().decode(ServiceUpdate.self, from: data)
         else { throw AgentError.invalidResponse }
@@ -321,6 +420,12 @@ final class AgentStore: ObservableObject {
 
     private func lock(_ id: String) throws {
         guard writes.insert(id).inserted else { throw AgentError.message("上次操作仍在进行中。") }
+        stopRead(id)
+    }
+
+    private func stopRead(_ id: String) {
+        polls.removeValue(forKey: id)?.cancel()
+        inFlight.removeValue(forKey: id)?.cancel()
         reads[id] = nil
     }
 
@@ -332,7 +437,7 @@ final class AgentStore: ObservableObject {
         try lock(id)
         defer { writes.remove(id) }
         do {
-            let data = try await endpoint(current).request(path, method: method, token: current.token, body: body)
+            let data = try await channel(id).request(path, for: current, method: method, body: body)
             guard (try? JSONDecoder().decode(Receipt.self, from: data))?.ok == true
             else { throw AgentError.invalidResponse }
         } catch AgentError.rejected(let status, let text) {
@@ -353,48 +458,46 @@ final class AgentStore: ObservableObject {
         }
     }
 
-    private func endpoint(_ entry: DeviceCredential) throws -> AgentAPI {
-        guard let first = entry.device.urls.first else { throw AgentError.invalidCode }
-        return try AgentAPI(baseURL: first, fingerprint: entry.device.fingerprint)
-    }
-
-    private func state(_ entry: DeviceCredential) async throws -> (AgentAPI, Data) {
-        let preferred = try endpoint(entry)
-        let device = entry.device
-        let multiRoute = !onlineIDs.contains(device.id) && device.urls.count > 1
-        do {
-            if multiRoute {
-                let api = try await AgentAPI.reachable(urls: device.urls, pin: device.fingerprint)
-                return (api, try await api.request("/v1/state", token: entry.token))
-            }
-            return (preferred, try await preferred.request("/v1/state", token: entry.token))
-        } catch let error as AgentError {
-            switch error {
-            case .offline, .identity: break
-            default: throw error
-            }
-            var urls: Set<String> = multiRoute ? [] : Set(device.urls.dropFirst())
-            if let local = await BonjourLookup().endpoint(for: device.id) { urls.insert(local) }
-            urls.remove(preferred.baseURL)
-            guard !urls.isEmpty else { throw error }
-            let api = try await AgentAPI.reachable(urls: Array(urls), pin: device.fingerprint)
-            return (api, try await api.request("/v1/state", token: entry.token))
-        }
-    }
-
     private func fetch(_ id: String, afterWrite: Bool = false) async throws {
         guard let current = credentials[id], afterWrite || !writes.contains(id) else { return }
         let nonce = UUID()
         reads[id] = nonce
-        defer { if reads[id] == nonce { reads[id] = nil } }
+        // A stable WAN session normally avoids probing unrelated LANs. Retry
+        // the faster local route periodically and on Wi-Fi/network changes.
+        let route = activeRoute(id)
+        let retryLocal = route == .relay && current.mode != .relay &&
+            (nextLocalProbe[id] ?? .distantPast) <= Date()
+        let lastRoute = retryLocal ? nil : route
+        inFlight[id]?.cancel()
+        let read = Task { try await DeviceConnection.sync(current, active: lastRoute) }
+        inFlight[id] = read
+        defer {
+            if reads[id] == nonce {
+                reads[id] = nil
+                inFlight[id] = nil
+            }
+        }
         do {
-            let (api, data) = try await state(current)
+            let result = try await withTaskCancellationHandler {
+                try await read.value
+            } onCancel: {
+                read.cancel()
+            }
             try Task.checkCancellation()
             guard reads[id] == nonce, credentials[id]?.token == current.token else { return }
-            let value = try Self.decodeSnapshot(data, expectedID: id)
+            let value = result.snapshot
             var old = snapshots[id]
             let now = Date()
-            let routes = Self.routes(via: api, advertised: value.urls, saved: current.device.urls)
+            let routes: [String]
+            switch result.connection {
+            case .local(let api):
+                routes = Self.routes(via: api, advertised: value.urls, saved: current.device.urls)
+            case .relay:
+                // The relay is not a private origin. Retain the last direct
+                // route, learning only validated addresses from this PC.
+                routes = Self.routes(via: try AgentAPI.preferred(current),
+                                     advertised: value.urls, saved: current.device.urls)
+            }
             if routes != current.device.urls || current.device.name != value.name {
                 var updated = current
                 updated.device.name = value.name
@@ -406,6 +509,10 @@ final class AgentStore: ObservableObject {
             }
             snapshots[id] = value
             lastSync[id] = now
+            connections[id] = result.connection
+            if result.connection.mode == .relay && lastRoute != .relay {
+                nextLocalProbe[id] = now.addingTimeInterval(120)
+            }
             onlineIDs.insert(id)
             errors[id] = serviceNotice(value)
             // Avoid rewriting full task history on every idle heartbeat.
@@ -420,10 +527,10 @@ final class AgentStore: ObservableObject {
                 AgentAlerts.compare(old: old, new: value)
             }
         } catch {
-            if reads[id] == nonce {
-                onlineIDs.remove(id)
-                if !Task.isCancelled { errors[id] = error.localizedDescription }
-            }
+            // A newer preference or write can deliberately supersede a poll.
+            guard reads[id] == nonce else { return }
+            onlineIDs.remove(id)
+            if !Task.isCancelled { errors[id] = error.localizedDescription }
             throw error
         }
     }

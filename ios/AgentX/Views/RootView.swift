@@ -7,18 +7,32 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if store.devices.isEmpty {
-                WelcomeView { pairing = true }
+            #if DEBUG && targetEnvironment(simulator)
+            if AgentXPreview.screen == "connection", let device = store.devices.first {
+                NavigationStack { DeviceView(device: device) }
+            } else if AgentXPreview.screen == "voice", let project = store.snapshot?.projects.first {
+                NewTaskView(project: project)
             } else {
-                DeviceTabs(tab: $tab, pairing: $pairing)
-                    .id(store.selectedID)
+                home
             }
+            #else
+            home
+            #endif
         }
         .sheet(isPresented: $pairing) { PairingView() }
         .tint(AXPalette.accent)
         .onOpenURL { url in
             guard url.scheme == "agentx", let raw = url.host, let dest = AXTab(rawValue: raw) else { return }
             tab = dest
+        }
+    }
+
+    @ViewBuilder private var home: some View {
+        if store.devices.isEmpty {
+            WelcomeView { pairing = true }
+        } else {
+            DeviceTabs(tab: $tab, pairing: $pairing)
+                .id(store.selectedID)
         }
     }
 }

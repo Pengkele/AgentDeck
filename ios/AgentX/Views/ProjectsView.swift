@@ -151,71 +151,22 @@ struct ProjectView: View {
             }
             if let config {
                 VStack(spacing: 10) {
-                    LabeledContent("负责人", value: state.harnessName(config.lead.harness))
+                    let leads = config[.lead].count
+                    let owner = config.lead.title ?? state.harnessName(config.lead.harness)
+                    LabeledContent("负责人", value: leads == 1 ? owner : "\(owner) 等 \(leads) 人")
                     LabeledContent("协作", value: "\(config.supervisors.count) 名监督 · \(config.executors.count) 名执行")
+                    if (state.teamVersion ?? 1) >= 2 {
+                        let count = config[.acceptor].count
+                        LabeledContent("成果验收", value: count == 0 ? "沿用监督人" : "\(count) 名独立验收人")
+                    }
                     LabeledContent("每轮时限", value: "\(config.minutes) 分钟")
-                    LabeledContent("前沿调研", value: config.schedule.summary)
+                    let scouts = config[.scout].count
+                    LabeledContent("前沿调研", value: scouts == 1 ? config.schedule.summary : "\(scouts) 人 · \(config.schedule.summary)")
                 }
                 .font(.subheadline)
             }
         }
         .axPanel()
-    }
-}
-
-private struct NewTaskView: View {
-    @EnvironmentObject private var store: AgentStore
-    @Environment(\.dismiss) private var dismiss
-    let project: Project
-    @State private var goal = ""
-    @State private var busy = false
-    @State private var error: String?
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("希望这个项目实现什么？", text: $goal, axis: .vertical)
-                        .lineLimit(6...20)
-                        .focused($focused)
-                        .disabled(busy)
-                } header: {
-                    Text(project.name).textCase(nil)
-                } footer: {
-                    HStack(alignment: .top) {
-                        Text("方案须经你批准后才会执行。")
-                        Spacer()
-                        Text("\(goal.count) / 8000")
-                            .foregroundStyle(goal.count > 8000 ? AXPalette.danger : AXPalette.muted)
-                    }
-                }
-            }
-            .axPage()
-            .navigationTitle("发起任务")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }.disabled(busy)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("拟定方案") {
-                        busy = true
-                        Task {
-                            defer { busy = false }
-                            do {
-                                try await store.create(goal: goal.trimmed, projectID: project.id)
-                                dismiss()
-                            } catch { self.error = error.localizedDescription }
-                        }
-                    }
-                    .disabled(!store.canWrite || goal.trimmed.isEmpty || goal.count > 8000 || busy)
-                }
-            }
-            .onAppear { focused = true }
-            .axError($error)
-        }
-        .interactiveDismissDisabled(busy)
     }
 }
 

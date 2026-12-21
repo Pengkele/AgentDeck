@@ -66,7 +66,7 @@ xcrun simctl install "$device" "$app"
 echo "Starting screen capture at $(date -u)"
 for color in light dark; do
   xcrun simctl ui "$device" appearance "$color"
-  for screen in inbox review projects team usage devices scan; do
+  for screen in inbox review projects team usage devices scan connection voice; do
     xcrun simctl launch --terminate-running-process "$device" com.pengkele.agentdeck.native \
       -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN -AgentXPreview -Screen "$screen"
     sleep 2
@@ -76,3 +76,15 @@ done
 xcrun simctl terminate "$device" com.pengkele.agentdeck.native || true
 xcodebuild "${options[@]}" -test-timeouts-enabled YES \
   -default-test-execution-time-allowance 60 test-without-building
+
+# The app-hosted XCTest writes synthetic WidgetKit layout previews here. Keep
+# the normal screenshots and test result even if Xcode removed its test host.
+container="$(xcrun simctl get_app_container "$device" com.pengkele.agentdeck.native data 2>/dev/null || true)"
+if [[ -n "$container" ]]; then
+  for color in light dark; do
+    preview="$container/Documents/$color-widgets.png"
+    if [[ -s "$preview" ]]; then
+      cp "$preview" "$shots/" || echo "Could not copy $color widget preview"
+    fi
+  done
+fi

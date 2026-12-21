@@ -88,38 +88,10 @@ extension AgentStore {
             WidgetCenter.shared.reloadAllTimelines()
             return
         }
-        let usage = snapshot.usage.map { item in
-            var name = snapshot.harnesses.first { $0.id == item.harness }?.name ?? item.harness
-            if item.harness == "agy" {
-                if item.detail.contains("Gemini") { name = "agy · Gemini" }
-                if item.detail.contains("Claude") { name = "agy · Claude" }
-            }
-            let remaining = item.usedPercent.map { max(0, min(1, 1 - $0 / 100)) }
-            var parts: [String] = []
-            if let remaining {
-                parts.append(String(item.label.prefix(12)))
-                parts.append("余 \(Int((100 * remaining).rounded()))%")
-            } else if let cost = item.cost {
-                parts.append(cost.formatted(.currency(code: "USD")))
-            } else if let tokens = item.tokens {
-                parts.append(tokens.formatted(.number.notation(.compactName)) + " tokens")
-            } else {
-                parts.append("暂无数据")
-            }
-            let detail = parts.filter { !$0.isEmpty }.joined(separator: " · ")
-            return WidgetUsage(id: item.id, name: name, detail: detail, remaining: remaining)
-        }
-        let decisions = snapshot.tasks.filter {
-            ["awaiting_plan", "awaiting_result", "failed"].contains($0.phase)
-        }.count
-        let running = snapshot.tasks.filter {
-            ["research", "planning", "executing", "verifying"].contains($0.phase)
-        }.count
-        let next = WidgetSnapshot(updatedAt: lastUpdated, deviceName: snapshot.name,
-                                  decisions: decisions, running: running, usage: usage)
+        let next = snapshot.widgetSummary(at: lastUpdated)
         let old = WidgetSnapshot.load()
-        guard old?.deviceName != next.deviceName || old?.decisions != decisions ||
-              old?.running != running || old?.usage != usage ||
+        guard old?.deviceName != next.deviceName || old?.decisions != next.decisions ||
+              old?.running != next.running || old?.usage != next.usage || old?.activity != next.activity ||
               lastUpdated.timeIntervalSince(old?.updatedAt ?? .distantPast) >= 900 else { return }
         next.save()
         WidgetCenter.shared.reloadAllTimelines()

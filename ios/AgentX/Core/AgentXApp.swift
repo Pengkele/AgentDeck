@@ -20,7 +20,11 @@ struct AgentXApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView().environmentObject(store)
+            RootView()
+                .environmentObject(store)
+                .onOpenURL { url in
+                    VoiceShortcutController.handle(url)
+                }
         }
         .onChange(of: phase, initial: true) { _, next in
             if next == .active { store.start() }

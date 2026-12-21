@@ -9,12 +9,17 @@ final class BonjourLookup: NSObject, NetServiceDelegate {
 
     func endpoint(for deviceID: String) async -> String? {
         guard UUID(uuidString: deviceID) != nil, !Task.isCancelled else { return nil }
-        let result = await withCheckedContinuation { reply in
-            waiting = reply
-            let local = NetService(domain: "local.", type: "_agentx._tcp.", name: deviceID)
-            service = local
-            local.delegate = self
-            local.resolve(withTimeout: 2.0)
+        let result: String? = await withTaskCancellationHandler {
+            await withCheckedContinuation { reply in
+                guard !Task.isCancelled else { reply.resume(returning: nil); return }
+                waiting = reply
+                let local = NetService(domain: "local.", type: "_agentx._tcp.", name: deviceID)
+                service = local
+                local.delegate = self
+                local.resolve(withTimeout: 2.0)
+            }
+        } onCancel: {
+            self.complete(nil)
         }
         // NetService's delegate is weak. Keep this lookup alive until delivery.
         withExtendedLifetime(self) {}
