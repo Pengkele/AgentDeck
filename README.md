@@ -2,7 +2,9 @@
 
 # AgentX · 在 iPhone 上拍板
 
-AgentX 2.1.1 的任务在你自己的 Windows 电脑上运行。负责人和监督人把讨论收敛成一份方案。你在手机上批准后，执行人才能改动项目。负责人汇总测试结果，你可以验收或要求再改一轮。
+AgentX 的任务在你自己的 Windows 电脑上运行。负责人和监督人把讨论收敛成一份方案。你在手机上批准后，执行人才能改动项目。负责人汇总测试结果，你可以验收或要求再改一轮。
+
+**Windows 2.1.2 和 iPhone 2.1.1** 可搭配使用。手机已有 2.1.1 时，只需在「设备」更新 Windows 服务。同一岗位配置多人后，遇到额度受限或连接故障，服务会自动请另一名成员接手。见[接替规则](docs/workflow.md#同岗位接替)。
 
 ![待办、方案审批、项目和团队分工](docs/preview/workflow.png)
 
@@ -10,12 +12,12 @@ AgentX 2.1.1 的任务在你自己的 Windows 电脑上运行。负责人和监�
 
 ## 第一次使用
 
-[下载 AgentX 2.1.1 安装合集](https://github.com/Pengkele/AgentDeck/releases/download/v2.1.1/AgentX-2.1.1.zip) · [查看最新正式版](https://github.com/Pengkele/AgentDeck/releases/latest)
+[下载 AgentX 2.1.2 安装合集](https://github.com/Pengkele/AgentDeck/releases/download/v2.1.2/AgentX-2.1.2.zip) · [查看最新正式版](https://github.com/Pengkele/AgentDeck/releases/latest)
 
-1. 在已经登录 Codex、Claude Code 或 Antigravity CLI 的电脑上，以普通用户身份双击 `AgentX-Windows-2.1.1.exe`。它会自动安装、注册当前用户登录启动项并打开一次性二维码。Windows 若弹出防火墙提示，只给可信网络授权。
+1. 在已经登录 Codex、Claude Code 或 Antigravity CLI 的电脑上，以普通用户身份双击 `AgentX-Windows-2.1.2.exe`。它会自动安装、注册当前用户登录启动项并打开一次性二维码。Windows 若弹出防火墙提示，只给可信网络授权。
 2. 用 Sideloadly 重签安装 iPhone 包。常规版用 `AgentX-2.1.1-Sideloadly.ipa`。需要桌面和锁屏组件、且签名支持扩展和 App Group 时选 `AgentX-2.1.1-Widgets.ipa`。iOS 最低版本为 17。覆盖 1.7 请保留原签名团队和实际 Bundle ID。旧云端任务不会导入。
 3. 在同一可信网络中用 AgentX 扫码。配对码十分钟失效，重新双击同版本安装包可以再生成一个。每台电脑只接受一位手机持有者。手机可以添加多台电脑。
-4. 已配对、已预置中继的电脑会自动上线。旧手机直连时会补齐授权。若手机只开流量，双击已安装的同版程序，在「设备 → 扫码连接或恢复外网」扫描电脑的外网码即可，无需换回同一 Wi-Fi。选「测试外网」独立验证，详见[蜂窝、代理和 VPN](docs/relay.md)。公开安装包不含私人站点凭据。
+4. 已配对、已预置中继的电脑会自动上线。手机和电脑都能访问专用中继时，手机只用流量即可，不要求同一 Wi-Fi 或 VPN。手机还没有中继授权时，可直连自动补齐，也可双击同版电脑安装包，用「设备 → 扫码连接或恢复外网」扫描外网码。点「测试外网」独立验证。详见[蜂窝、代理和 VPN](docs/relay.md)。公开安装包不含私人站点凭据。
 5. 打开「项目」，选一个已识别的目录，保存团队与时限，提交目标。首次建议选有版本控制的小项目。若不希望模型主动消耗额度，请保持「自主调研」关闭。
 
 在 [Releases](https://github.com/Pengkele/AgentDeck/releases) 查看已发布的安装包。开发构建可从 [iOS](https://github.com/Pengkele/AgentDeck/actions/workflows/ios.yml) 和 [Windows](https://github.com/Pengkele/AgentDeck/actions/workflows/host.yml) 成功任务的附件取得。开发构建不等同于签名升级渠道的正式版。

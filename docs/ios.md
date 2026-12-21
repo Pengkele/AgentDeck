@@ -1,10 +1,10 @@
 # AgentX 2.1.1 · iPhone 使用说明
 
-适用于 iOS 17 及以上。Windows 负责运行智能体和保存项目，iPhone 用于配置团队、审批和验收。建议两端都升到 2.1.1，再开启远程连接和查看成员进度。
+适用于 iOS 17 及以上。Windows 负责运行智能体和保存项目，iPhone 用于配置团队、审批和验收。搭配 Windows 2.1.2 可启用同岗位接替。已装 iPhone 2.1.1 的用户不用重新签名安装。点任务组织图可查看接替人、原分工和已上报用量。
 
 ## 下载、安装与覆盖升级
 
-从 [GitHub Releases](https://github.com/Pengkele/AgentDeck/releases) 选择 2.1.1，下载一个 IPA，或解压 `AgentX-2.1.1.zip` 后打开 `iPhone` 文件夹。两版使用同一个应用标识，选装其一。正式版可在重签前按[下载校验说明](updates.md)核对文件。
+从 [GitHub Releases](https://github.com/Pengkele/AgentDeck/releases) 选择 2.1.2，下载一个 2.1.1 IPA，或解压 `AgentX-2.1.2.zip` 后打开 `iPhone` 文件夹。两版使用同一个应用标识，选装其一。正式版可在重签前按[下载校验说明](updates.md)核对文件。
 
 | 文件 | 适用场景 |
 | --- | --- |

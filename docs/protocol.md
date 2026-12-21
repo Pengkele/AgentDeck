@@ -19,7 +19,7 @@ Schedule { unit:String, every:Int }
 Binding { harness:String, model:String, effort:String, title:String?, instructions:String? }
 Task { id:String, projectId:String, goal:String, phase:String, plan:String, report:String, revision:Int, updatedAt:Int, createdAt:Int, round:Int,
        activity:Activity?, tokens:Int?, tokenBreakdown:[TaskTokenUsage]? }
-Activity {role:String, number:Int, count:Int, title:String, harness:String, step:String, round:Int, startedAt:Int, nickname:String?}
+Activity {role:String, number:Int, count:Int, title:String, harness:String, step:String, round:Int, startedAt:Int, nickname:String?, assignedNumber:Int?}
 TaskTokenUsage {role:String, number:Int, harness:String, model:String, tokens:Int, calls:Int, nickname:String?}
 Usage { harness:String, label:String, usedPercent:Double?, resetsAt:Int?, tokens:Int?, cost:Double?, detail:String }
 ```
@@ -41,6 +41,8 @@ activity 仅在成员调用期间出现，序号从 1 开始。任务 tokens 与
                  nickname:String?, nameCategory:String?}
 
 同一任务按 role 和 number 区分岗位，number 从 1 开始。nickname 是任务内稳定的文字昵称，nameCategory 仅在成员明细中出现。state 可为 queued、working、done、blocked、failed、skipped 或 unknown。当前调用只有 working 带 startedAt。elapsedSeconds 是本轮已结束调用累计耗时，calls 是相应调用次数。tokens 是同一任务中该岗位和绑定工具、模型的累计上报值。detail 只展示分工摘要或结构化的步骤结果。旧记录缺失时不伪造进度。附表 ax_team_progress 不更改旧服务使用的表结构或 user_version。
+
+Windows 2.1.2 沿用 protocolVersion 1 和 teamVersion 2。接替时，activity.assignedNumber 为原分工序号，activity.number 和 nickname 属于实际调用的成员。没有接替时可省略 assignedNumber。团队图的 detail 显示原因或接替的分工，调用次数、用量及多项验收统计按实际人员归集。同一轮的不可用记录与已接替分工独立保存在 ax_handoffs 附表，不改变 user_version。旧客户端可忽略新字段。
 
 ### 中继
 
