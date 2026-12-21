@@ -204,6 +204,179 @@ async def test_online_requires_authenticated_exchange(tmp_path, monkeypatch):
         assert worker.status == "online" and not worker.last_error
 
 
+@pytest.mark.parametrize(("old_failure", "new_failure"), [
+    (True, False), (False, True), (True, True), (False, False),
+])
+async def test_older_receipt_never_replaces_newer_observation(
+        tmp_path, monkeypatch, old_failure, new_failure):
+    worker = host(tmp_path)
+    pending, release = asyncio.Event(), asyncio.Event()
+    now = [10]
+    newer = str(uuid4())
+    completed = []
+
+    async def forward(*args):
+        return 200, b"{}"
+
+    async def reply(client, key, ident, box):
+        assert answer(worker, ident, box) == (200, {})
+        if ident == IDENT:
+            pending.set()
+            await release.wait()
+        completed.append(ident)
+        if ident == IDENT and old_failure:
+            raise TimeoutError(TOKEN)
+        if ident == newer and new_failure:
+            raise relay._SiteError(429)
+
+    monkeypatch.setattr(stream.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(worker, "_forward", forward)
+    monkeypatch.setattr(stream, "_reply", reply)
+    capacity = asyncio.Semaphore(0)
+    old = asyncio.create_task(worker._deliver(None, envelope(worker), capacity))
+    try:
+        await asyncio.wait_for(pending.wait(), 2)
+        await asyncio.wait_for(worker._deliver(None, envelope(worker, newer), capacity), 2)
+        expected = ("offline", "中继暂时限流", 0) if new_failure else ("online", "", 10)
+        assert (worker.status, worker.last_error, worker._verified) == expected
+        now[0] += 15
+    finally:
+        release.set()
+        await asyncio.wait_for(old, 2)
+    assert completed == [newer, IDENT]
+    assert (worker.status, worker.last_error, worker._verified) == expected
+
+
+@pytest.mark.parametrize("clock", ["expired", "future", "forged"])
+async def test_clock_diagnostic_and_untrusted_input_during_post(tmp_path, monkeypatch, clock):
+    worker = host(tmp_path)
+    pending, release = asyncio.Event(), asyncio.Event()
+
+    async def forward(*args):
+        return 200, b"{}"
+
+    async def reply(client, key, ident, box):
+        if ident == IDENT:
+            pending.set()
+            await release.wait()
+        else:
+            assert clock == "expired" and answer(worker, ident, box)[0] == 408
+
+    monkeypatch.setattr(worker, "_forward", forward)
+    monkeypatch.setattr(stream, "_reply", reply)
+    old = asyncio.create_task(worker._deliver(None, envelope(worker), asyncio.Semaphore(0)))
+    try:
+        await asyncio.wait_for(pending.wait(), 2)
+        item = envelope(worker, str(uuid4()), expires=0 if clock == "expired" else int(time.time()) + 300)
+        if clock == "forged":
+            item["box"] = "bad"
+        await worker._deliver(None, item, asyncio.Semaphore(0))
+    finally:
+        release.set()
+        await asyncio.wait_for(old, 2)
+    if clock == "forged":
+        assert worker.status == "online" and not worker.last_error
+    else:
+        assert worker.status == "waiting" and "时间" in worker.last_error
+
+
+async def test_listener_failure_supersedes_local_dispatch_then_recovers(tmp_path, monkeypatch):
+    worker = host(tmp_path)
+    local_started, failed = asyncio.Event(), asyncio.Event()
+    old_done, new_done = asyncio.Event(), asyncio.Event()
+    newer = str(uuid4())
+    attempts = []
+    sleep = asyncio.sleep
+
+    async def pause(delay):
+        if delay < 1:
+            return await sleep(0)
+        assert delay == 1
+        failed.set()
+        await old_done.wait()
+
+    async def receive(*args):
+        attempts.append(worker.status)
+        if len(attempts) == 1:
+            return envelope(worker)
+        if len(attempts) == 2:
+            await local_started.wait()
+            raise relay._SiteError(429)
+        if len(attempts) == 3:
+            assert worker.status == "offline" and "限流" in worker.last_error
+            return envelope(worker, newer)
+        await new_done.wait()
+        assert worker.status == "online" and not worker.last_error
+        worker.stop()
+        return {}
+
+    async def forward(*args):
+        if not local_started.is_set():
+            local_started.set()
+            await failed.wait()
+            # _Endpoint writes its own local error here, after the GET failed.
+            raise OSError(TOKEN)
+        assert worker.status == "offline" and "限流" in worker.last_error
+        return 200, b"{}"
+
+    async def reply(client, key, ident, box):
+        assert worker.status == "offline" and "限流" in worker.last_error
+        if ident == IDENT:
+            assert answer(worker, ident, box)[0] == 502
+            old_done.set()
+        else:
+            assert ident == newer and answer(worker, ident, box)[0] == 200
+            new_done.set()
+
+    monkeypatch.setattr(stream.asyncio, "sleep", pause)
+    monkeypatch.setattr(stream, "_receive", receive)
+    monkeypatch.setattr(worker, "_forward", forward)
+    monkeypatch.setattr(stream, "_reply", reply)
+    await asyncio.wait_for(worker.run(), 3)
+    assert len(attempts) == 4 and worker.status == "offline" and not worker.last_error
+
+
+async def test_older_slot_failure_cannot_hide_newer_authenticated_reply(tmp_path, monkeypatch):
+    worker = host(tmp_path)
+    listening, completed = asyncio.Event(), asyncio.Event()
+    delivered = False
+    sleep = asyncio.sleep
+
+    async def pause(delay):
+        if delay < 1:
+            return await sleep(0)
+        assert delay == 1 and completed.is_set()
+        assert worker.status == "online" and not worker.last_error
+        worker.stop()
+
+    async def receive(client, key, slot):
+        nonlocal delivered
+        if slot == 1:
+            listening.set()
+            await completed.wait()
+            raise TimeoutError(TOKEN)
+        assert slot == 2
+        await listening.wait()
+        if not delivered:
+            delivered = True
+            return envelope(worker)
+        await asyncio.Future()
+
+    async def forward(*args):
+        return 200, b"{}"
+
+    async def reply(*args):
+        completed.set()
+
+    monkeypatch.setattr(stream.time, "time", lambda: 1200)
+    monkeypatch.setattr(stream.asyncio, "sleep", pause)
+    monkeypatch.setattr(stream, "_receive", receive)
+    monkeypatch.setattr(worker, "_forward", forward)
+    monkeypatch.setattr(stream, "_reply", reply)
+    await asyncio.wait_for(worker.run(), 3)
+    assert completed.is_set() and not worker.last_error
+
+
 async def test_pinned_loopback_overlapping_receipts_and_revocation(tmp_path, monkeypatch):
     identity = Identity(tmp_path, lambda _: None)
     queue, release = asyncio.Queue(), asyncio.Event()

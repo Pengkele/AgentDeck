@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+from itertools import count
 import json
 from pathlib import Path
 import sqlite3
@@ -81,33 +82,61 @@ async def _reply(client, key, ident, box):
 
 class Stream(relay._Endpoint):
     def __init__(self, directory: Path, device_id: str, digest: bytes, port: int, fingerprint: str):
+        self._dispatch = asyncio.Lock()
         super().__init__(directory, device_id, digest, port, fingerprint)
         self._device = device_id
-        self._dispatch = asyncio.Lock()
+        self._events = count()
+        self._reported = -1
         self._verified = 0.0
         self.status = "waiting"
+
+    @property
+    def last_error(self) -> str:
+        return self._error
+
+    @last_error.setter
+    def last_error(self, message: str):
+        # _Endpoint._process clears or sets last_error during local dispatch.
+        # Keep that diagnostic with its receipt until the exchange finishes.
+        if self._dispatch.locked():
+            self._dispatch_error = message
+        else:
+            self._error = message
 
     def _derive(self, token: str) -> bytes:
         return seed(token, self._device)
 
-    def _failed(self, exc):
-        self.status = "offline"
-        self.last_error = relay._diagnosis(exc)
+    def _report(self, event, status, error=""):
+        # An older POST (or an overlapping slot's GET) can finish much later.
+        # Only order the observations, never cancel an outstanding receipt.
+        if event < self._reported:
+            return
+        self._reported = event
+        self._error = error
+        if status is not None:
+            self.status = status
+        if status == "online":
+            self._verified = time.monotonic()
 
-    async def _deliver(self, client, item, capacity):
+    async def _deliver(self, client, item, capacity, event=None):
+        if event is None:
+            event = next(self._events)
         try:
             # Keep the local requests ordered, including pairing revocation.
             # A slow phone retrieving a receipt must not hold this lock.
             async with self._dispatch:
+                self._dispatch_error = None
                 result = await self._process(item)
-            if result is not None:
-                ident, answer, status = result
-                await _reply(client, self._seed, ident, answer)
-                if 200 <= status < 300:
-                    self._verified = time.monotonic()
-                    self.status = "online"
+                diagnostic = self._dispatch_error
+            if result is None:
+                if diagnostic:
+                    self._report(event, None, diagnostic)
+                return
+            ident, answer, status = result
+            await _reply(client, self._seed, ident, answer)
+            self._report(event, "online" if 200 <= status < 300 else None, diagnostic or "")
         except _ERRORS as exc:
-            self._failed(exc)
+            self._report(event, "offline", relay._diagnosis(exc))
         finally:
             capacity.release()
 
@@ -119,13 +148,15 @@ class Stream(relay._Endpoint):
             await capacity.acquire()
             handed_off = False
             started = time.monotonic()
+            poll = next(self._events)
             try:
                 if self._stop.is_set() or slot not in _slots(time.time()):
                     return
                 item = await _receive(client, self._seed, slot)
                 if self._stop.is_set() or slot not in _slots(time.time()):
                     return
-                group.create_task(self._deliver(client, item, capacity))
+                # Stamp at receipt, before the next GET can fail or rotate.
+                group.create_task(self._deliver(client, item, capacity, next(self._events)))
                 handed_off = True
                 backoff = 1
                 # Even a peer returning the same unreadable envelope instantly
@@ -136,10 +167,10 @@ class Stream(relay._Endpoint):
                 if isinstance(exc, TimeoutError) and time.monotonic() - started >= _WAIT:
                     # No sender during the long GET. This proves no phone reachability.
                     if self.status == "offline":
-                        self.status, self.last_error = "waiting", ""
+                        self._report(poll, "waiting")
                     backoff = 1
                     continue
-                self._failed(exc)
+                self._report(poll, "offline", relay._diagnosis(exc))
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 8)
             finally:
