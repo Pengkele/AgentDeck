@@ -38,6 +38,13 @@ def _codex_args(cwd: Path, role: str) -> list[str]:
     for feature in ("apps", "computer_use", "plugins", "multi_agent_v2", "skill_mcp_dependency_install"):
         args += ["--disable", feature]
     config = read_settings(codex_home() / "config.toml")
+    if os.name == "nt":
+        # The elevated legacy sandbox re-runs administrator setup whenever a
+        # proxy port changes. Prefer MXC and request a restricted-token fallback
+        # for this process only. Preserve a user's explicit MXC-only selection.
+        windows = config.get("windows")
+        if not isinstance(windows, dict) or windows.get("sandbox") != "mxc":
+            args += ["-c", 'windows.sandbox="unelevated"', "-c", "features.prefer_mxc=true"]
     sources = [config]
     for directory in (*reversed(cwd.parents), cwd):
         sources.append(read_settings(directory / ".codex/config.toml"))
@@ -98,7 +105,7 @@ def _agy_args(role: str) -> list[str]:
 
 
 def _command(harness: str, role: str, cwd: Path, model: str, effort: str) -> list[str]:
-    if harness not in NAMES or role not in ("lead", "supervisor", "scout", "executor"):
+    if harness not in NAMES or role not in ("lead", "supervisor", "acceptor", "scout", "executor"):
         raise RuntimeError("未知的角色或命令行工具")
     if (model != "" and not valid_model(model)) or (effort != "" and not valid_effort(effort)):
         raise RuntimeError("模型或思考强度格式不正确")

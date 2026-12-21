@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -19,6 +20,7 @@ _ACTIVE = {"research", "planning", "executing", "verifying"}
 _CLOSED = {"completed", "cancelled"}
 _SECONDS = {"hour": 3600, "day": 86400, "week": 604800}
 _MAX_CORRECTIONS = 2
+_MAX_MEMBERS = 32
 _SCHEMA = 2
 
 
@@ -51,6 +53,13 @@ def _validate(config):
             if (not isinstance(field, str) or len(field) > 256 or field.startswith("-")
                     or not all(c.isprintable() for c in field)):
                 raise ValueError("模型或思考强度不正确")
+        title, duties = value.get("title", ""), value.get("instructions", "")
+        if (not isinstance(title, str) or len(title) > 40
+                or any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in title)):
+            raise ValueError("角色名称应在 40 字以内并使用单行文本")
+        if (not isinstance(duties, str) or len(duties) > 1000
+                or any(c not in "\r\n\t" and unicodedata.category(c) in {"Cc", "Cf", "Cs"} for c in duties)):
+            raise ValueError("职责说明应在 1000 字以内")
 
     if not isinstance(config, dict) or not bounded(config.get("minutes"), 1440):
         raise ValueError("工作时长范围是 1–1440 分钟")
@@ -60,20 +69,38 @@ def _validate(config):
         raise ValueError("调研周期不正确")
     binding(config.get("lead"))
     binding(config.get("scout"))
-    for key, maximum in (("supervisors", 4), ("executors", 8)):
-        group = config.get(key)
-        if not isinstance(group, list) or not bounded(len(group), maximum):
-            raise ValueError("需指定 1–4 名监督人及 1–8 名执行人")
+    for key in ("coLeads", "additionalScouts", "supervisors", "executors", "acceptors"):
+        # Primary lead and first scout remain separate fields in both wire formats.
+        included = int(key in ("coLeads", "additionalScouts"))
+        group = config.get(key, [])
+        if key == "acceptors" and group == []:
+            continue
+        if not isinstance(group, list) or not bounded(len(group) + included, _MAX_MEMBERS):
+            raise ValueError(f"每类角色应指定 1–{_MAX_MEMBERS} 人，含首位负责人和调研员")
         for member in group:
             binding(member)
 
 
-def _public(row):
-    return {key: row[key] for key in _PUBLIC}
-
-
 def _encode(data):
     return json.dumps(data, ensure_ascii=False)
+
+
+def _short(text, size):
+    return text if len(text) <= size else text[:size] + "…"
+
+
+def _work_summary(events):
+    # The last event may be an unanswered blocker. Preserve it in full.
+    if not events:
+        return []
+    limit = 18000 // len(events)
+    return [dict(event, text=_short(event["text"], limit)) for event in events[:-1]] + [events[-1]]
+
+
+def _evidence_summary(reviews):
+    # Preserve each decision and criterion number even for 64 reviewers × 12 checks.
+    limit = max(64, 24000 // sum(len(items) for items in reviews))
+    return [[_short(item, limit) for item in items] for items in reviews]
 
 
 def _overlap(first, second):
@@ -87,6 +114,7 @@ class Engine:
         self._path, self._runner = db_path, runner
         self._started = False
         self._jobs = {}
+        self._activities = {}
         self._db = self._connect()
 
     def _connect(self):
@@ -99,6 +127,16 @@ class Engine:
             conn.execute("PRAGMA journal_mode=WAL")
             for migration in (self._install_v1, self._install_v2)[version:]:
                 migration(conn)
+            # Optional telemetry is separate from the workflow schema. A 2.0
+            # service can still reopen this database after a package rollback.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS ax_task_tokens (
+                    taskId TEXT NOT NULL, role TEXT NOT NULL, number INTEGER NOT NULL,
+                    harness TEXT NOT NULL, model TEXT NOT NULL,
+                    tokens INTEGER NOT NULL, calls INTEGER NOT NULL,
+                    PRIMARY KEY(taskId, role, number, harness, model)
+                )
+            """)
             return conn
         except Exception:
             conn.close()
@@ -178,6 +216,47 @@ class Engine:
             logging.warning("Could not read CLI usage")
             return []
 
+    def _record_task_tokens(self, task_id, role, number, binding, tokens):
+        # The task may span several rounds, with different bindings in the same
+        # seat. Capture the exact frozen binding of this invocation, never the
+        # project's current defaults. The 7-day dashboard is accounted separately.
+        if self._db is None or type(tokens) is not int or not 0 <= tokens < 2**63:
+            return
+        try:
+            with self._db:
+                spent = self._db.execute(
+                    "SELECT COALESCE(SUM(tokens),0) FROM ax_task_tokens WHERE taskId=?", (task_id,)
+                ).fetchone()[0]
+                if spent + tokens >= 2**63:
+                    return
+                self._db.execute("""
+                    INSERT INTO ax_task_tokens(taskId,role,number,harness,model,tokens,calls)
+                    VALUES (?,?,?,?,?,?,1)
+                    ON CONFLICT(taskId,role,number,harness,model) DO UPDATE SET
+                        tokens=tokens+excluded.tokens, calls=calls+1
+                """, (task_id, role, number, binding["harness"], binding["model"], tokens))
+        except (sqlite3.Error, UnicodeError, OverflowError):
+            logging.warning("Could not record task usage")
+
+    def _public(self, row):
+        result = {key: row[key] for key in _PUBLIC}
+        activity = self._activities.get(row["id"])
+        if activity and row["running"] and row["phase"] in _ACTIVE:
+            result["activity"] = activity.copy()
+        try:
+            entries = self._db.execute("""
+                SELECT role,number,harness,model,tokens,calls FROM ax_task_tokens
+                WHERE taskId=? ORDER BY rowid
+            """, (row["id"],))
+            breakdown = [dict(entry) for entry in entries]
+        except sqlite3.Error:
+            logging.warning("Could not read task usage")
+            return result
+        if breakdown:
+            result["tokenBreakdown"] = breakdown
+            result["tokens"] = sum(item["tokens"] for item in breakdown)
+        return result
+
     async def start(self):
         if self._started:
             return
@@ -196,6 +275,7 @@ class Engine:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
         self._jobs.clear()
+        self._activities.clear()
         if self._db is not None:
             self._db.close()
             self._db = None
@@ -237,7 +317,7 @@ class Engine:
     def tasks(self, limit=50):
         rows = self._db.execute("""
             SELECT * FROM ax_tasks WHERE rowid IN (
-                SELECT rowid FROM ax_tasks WHERE phase NOT IN ('completed','cancelled')
+                SELECT rowid FROM ax_tasks WHERE hidden=0 AND phase NOT IN ('completed','cancelled')
                 UNION ALL
                 SELECT * FROM (
                     SELECT rowid FROM ax_tasks WHERE hidden=0 AND phase IN ('completed','cancelled')
@@ -245,7 +325,7 @@ class Engine:
                 )
             ) ORDER BY updatedAt DESC,rowid DESC
         """, (-1 if limit is None else max(0, limit),))
-        return [_public(row) for row in rows]
+        return [self._public(row) for row in rows]
 
     def _occupied(self, project_id, cwd):
         # A cancelled child may still be unwinding its process tree.
@@ -281,7 +361,7 @@ class Engine:
             raise ValueError("当前工作目录或关联的父子目录已有未结任务")
         row = self._create(project, goal.strip(), False)
         self._launch(row)
-        return _public(row)
+        return self._public(row)
 
     def _change(self, row, phase, **fields):
         # Callers supply only internal column names. Revisions serialize phone decisions.
@@ -331,7 +411,7 @@ class Engine:
         else:
             raise ValueError("此阶段不支持该操作")
         self._launch(row)
-        return _public(row)
+        return self._public(row)
 
     async def tick(self):
         if not self._started:
@@ -397,8 +477,26 @@ class _Round:
     def __init__(self, engine, row, deadline):
         self.engine, self.row, self.deadline = engine, row, deadline
         self.config = json.loads(row["config"])
-        self.workers = len(self.config["executors"])
-        self.supervisors = range(1, len(self.config["supervisors"]) + 1)
+        self.members = {
+            "lead": [self.config["lead"], *self.config.get("coLeads", [])],
+            "scout": [self.config["scout"], *self.config.get("additionalScouts", [])],
+            "supervisor": self.config["supervisors"],
+            "executor": self.config["executors"],
+            # An absent group means each supervisor's existing verification is also
+            # their acceptance decision. Upgrades must not silently double the calls.
+            "acceptor": self.config.get("acceptors", []),
+        }
+        self.workers = len(self.members["executor"])
+        self.reviewers = [("lead", n) for n in range(2, len(self.members["lead"]) + 1)]
+        self.reviewers.extend(("supervisor", n) for n in range(1, len(self.members["supervisor"]) + 1))
+        self.verifiers = [(role, n) for role in ("supervisor", "acceptor")
+                          for n in range(1, len(self.members[role]) + 1)]
+        limit = 14000 // sum(map(len, self.members.values()))
+        self.roster = {
+            role: [dict(title=m.get("title", ""), instructions=_short(m.get("instructions", ""), limit))
+                   for m in members]
+            for role, members in self.members.items()
+        }
         self.plan = json.loads(row["proposal"])
 
     def _remaining(self):
@@ -415,18 +513,30 @@ class _Round:
         self._guard()
         self.row = self.engine._change(self.row, phase, **fields)
 
-    async def _ask(self, step, role, number=None, **context):
+    async def _ask(self, step, role, number=1, **context):
         self._guard()
-        if number is None:
-            binding = self.config[role]
-        else:
-            binding = self.config[role + "s"][number - 1]
-            context["number"] = number
-        message = prompts.prompt(step, goal=self.row["goal"], **context)
-        result = await self.engine._runner(
-            role=role, binding=binding.copy(), cwd=self.row["cwd"], project_id=self.row["projectId"],
-            prompt=message, timeout=self._remaining(),
+        binding = self.members[role][number - 1]
+        # Custom duties are prompt data only. They never select a command or a permission.
+        message = prompts.prompt(
+            step, goal=self.row["goal"], role=role, number=number, team=self.roster,
+            title=binding.get("title", ""), instructions=binding.get("instructions", ""), **context,
         )
+        task_id = self.row["id"]
+        # Progress is ephemeral and never changes an approval revision. It cannot
+        # survive cancellation, a failed CLI invocation or a host restart.
+        self.engine._activities[task_id] = dict(
+            role=role, number=number, count=len(self.members[role]), title=binding.get("title", ""),
+            harness=binding["harness"], step=step, round=self.row["round"], startedAt=_now(),
+        )
+        try:
+            result = await self.engine._runner(
+                role=role, binding={key: binding[key] for key in ("harness", "model", "effort")},
+                cwd=self.row["cwd"], project_id=self.row["projectId"],
+                prompt=message, timeout=self._remaining(),
+            )
+        finally:
+            self.engine._activities.pop(task_id, None)
+        self.engine._record_task_tokens(task_id, role, number, binding, result.get("tokens"))
         self._guard()  # Ignore a late reply even if the runner swallowed cancellation.
         count = len(self.plan["checks"]) if step == "verify" else self.workers
         try:
@@ -450,29 +560,45 @@ class _Round:
             ORDER BY updatedAt DESC,rowid DESC LIMIT 10
         """, (self.row["projectId"], self.row["id"]))
         recent = [dict(goal=r["goal"][:300], outcome=r["phase"], summary=r["report"][:200]) for r in prior]
-        idea = await self._ask("survey", "scout", recent=recent)
-        reason = idea["text"] if idea["action"] == "skip" else ""
-        if not reason:
-            votes = [await self._ask("screen", "lead", idea=idea["text"])]
-            votes += [await self._ask("screen", "supervisor", n, idea=idea["text"]) for n in self.supervisors]
-            reason = "\n".join(vote["text"] for vote in votes if vote["action"] != "approve")
-        if reason:
-            self._advance("completed", hidden=1, running=0, goal=idea["text"], report=reason)
+        surveys = [await self._ask("survey", "scout", n, recent=recent)
+                   for n in range(1, len(self.members["scout"]) + 1)]
+        candidates = [{"scout": n, "text": result["text"]} for n, result in enumerate(surveys, 1)
+                      if result["action"] == "suggest"]
+        if not candidates:
+            reasons = "\n".join(_short(item["text"], 300) for item in surveys)
+            self._advance("completed", hidden=1, running=0, report=reasons)
             return False
-        self._advance("planning", goal=idea["text"], survey=0)
+        if len(candidates) > 1:
+            chosen = await self._ask("synthesize", "lead", candidates=candidates, recent=recent)
+            if chosen["action"] == "skip":
+                self._advance("completed", hidden=1, running=0, report=chosen["text"])
+                return False
+            idea = chosen["text"]
+        else:
+            idea = candidates[0]["text"]
+        votes = [await self._ask("screen", role, n, idea=idea)
+                 for role, n in [("lead", 1), *self.reviewers]]
+        reason = "\n".join(vote["text"] for vote in votes if vote["action"] != "approve")
+        if reason:
+            self._advance("completed", hidden=1, running=0, goal=idea, report=reason)
+            return False
+        self._advance("planning", goal=idea, survey=0)
         return True
 
     async def _plan(self):
         objections = []
+        prior = json.loads(self.row["previous"])
+        if "report" in prior:
+            prior["report"] = _short(prior["report"], 18000)
         context = dict(workerCount=self.workers, executors=self.config["executors"],
-                       budgetMinutes=self.config["minutes"], priorRound=json.loads(self.row["previous"]))
+                       budgetMinutes=self.config["minutes"], priorRound=prior)
         for _ in range(_MAX_CORRECTIONS + 1):
             self.plan = await self._ask(
                 "draft", "lead", **context, draft=self.plan, objections=objections,
             )
-            votes = [await self._ask("review", "supervisor", n, **context, draft=self.plan)
-                     for n in self.supervisors]
-            objections = [v["text"] for v in votes if v["action"] != "approve"]
+            votes = [await self._ask("review", role, n, **context, draft=self.plan)
+                     for role, n in self.reviewers]
+            objections = [_short(v["text"], 28000 // len(votes)) for v in votes if v["action"] != "approve"]
             if not objections:
                 self._advance("awaiting_plan", running=0, remaining=self._remaining(),
                               plan=prompts.plan_text(self.plan, self.config), proposal=_encode(self.plan))
@@ -482,13 +608,13 @@ class _Round:
     async def _perform(self, worker, direction, work):
         for attempt in range(_MAX_CORRECTIONS + 1):
             answer = await self._ask("execute", "executor", worker, approved=self.plan,
-                                     direction=direction, work=work)
+                                     direction=direction, work=_work_summary(work))
             work.append({"worker": worker, **answer})
             if answer["action"] == "done":
                 return ""
             if attempt == _MAX_CORRECTIONS:
                 return "已达协调次数上限，执行仍受阻"
-            reply = await self._ask("resolve", "lead", approved=self.plan, work=work)
+            reply = await self._ask("resolve", "lead", approved=self.plan, work=_work_summary(work))
             if reply["action"] == "stop":
                 return reply["text"]
             direction = reply["text"]
@@ -501,25 +627,30 @@ class _Round:
                 break
         for attempt in range(_MAX_CORRECTIONS + 1):
             self._advance("verifying")
-            evidence = [await self._ask("verify", "supervisor", n, approved=self.plan, work=work)
-                        for n in self.supervisors]
+            # Each verifier sees the same approved plan, never a peer's decision.
+            history = _work_summary(work)
+            evidence = [await self._ask("verify", role, n, approved=self.plan, work=history)
+                        for role, n in self.verifiers]
+            feedback = dict(approved=self.plan, work=history, evidence=_evidence_summary(evidence),
+                            reviewers=self.verifiers)
             passed = all(item.startswith("PASS ") for review in evidence for item in review)
             if blocked or passed or attempt == _MAX_CORRECTIONS:
                 break
-            fix = await self._ask("rework", "lead", approved=self.plan, work=work, evidence=evidence)
+            fix = await self._ask("rework", "lead", **feedback)
             if fix["action"] == "stop":
                 blocked = fix["text"]
                 break
             self._advance("executing")
             blocked = await self._perform(fix["worker"], fix["text"], work)
-        summary = await self._ask("report", "lead", approved=self.plan, work=work,
-                                  evidence=evidence, blocked=blocked)
+        summary = await self._ask("report", "lead", **feedback, blocked=blocked)
         verdict = "执行受阻" if blocked else ("验收通过" if passed else "存在未通过项")
         lines = [verdict, summary["text"]]
         if blocked:
             lines.append(blocked)
-        for n, review in enumerate(evidence, 1):
-            lines.extend(["", f"监督 {n} · 验收记录"])
+        for (role, n), review in zip(self.verifiers, evidence, strict=True):
+            kind = "监督" if role == "supervisor" else "独立验收"
+            title = self.members[role][n - 1].get("title") or "验收记录"
+            lines.extend(["", f"{kind} {n} · {title}"])
             for item in review:
                 status, number, proof = item.split(" ", 2)
                 lines.append(f"{number}. {'通过' if status == 'PASS' else '未通过'}　{proof}")

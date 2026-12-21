@@ -16,6 +16,7 @@ from . import PROTOCOL, __version__, discovery, harness, network, updates, usage
 from .engine import Engine
 from .harness_discovery import valid_effort, valid_model
 from .identity import Identity
+from .remote import Remote
 
 
 def error(message, status):
@@ -25,6 +26,9 @@ def error(message, status):
 async def body(request):
     if request.content_type != "application/json":
         raise ValueError("需要 JSON")
+    if request.method == "PUT" and request.match_info.get("project"):
+        # Only a roster of 160 long, multibyte role descriptions needs this.
+        request = request.clone(client_max_size=2 * 1024 * 1024)
     try:
         value = await request.json()
         if not isinstance(value, dict):
@@ -35,9 +39,14 @@ async def body(request):
     return value
 
 
-def validate_team(config, tools):
+EXTRA_GROUPS = {"coLeads", "additionalScouts", "acceptors"}
+
+
+def validate_team(config, tools, previous=None):
     def check(member):
-        if not isinstance(member, dict) or set(member) != {"harness", "model", "effort"}:
+        required = {"harness", "model", "effort"}
+        if (not isinstance(member, dict) or not required <= member.keys()
+                or member.keys() - required - {"title", "instructions"}):
             raise ValueError("请完整设置角色")
         if not isinstance(member["harness"], str):
             raise ValueError("请指定执行工具")
@@ -52,14 +61,21 @@ def validate_team(config, tools):
             if not valid_effort(effort) or effort not in supported:
                 raise ValueError("该模型不支持所选思考强度")
 
-    if set(config) != {"lead", "scout", "supervisors", "executors", "schedule", "minutes"}:
+    required = {"lead", "scout", "supervisors", "executors", "schedule", "minutes"}
+    if not required <= config.keys() or config.keys() - required - EXTRA_GROUPS:
         raise ValueError("配置不完整")
+    if previous and not EXTRA_GROUPS <= config.keys():
+        members = [previous["lead"], previous["scout"], *previous["supervisors"], *previous["executors"]]
+        if (any(previous.get(key) and key not in config for key in EXTRA_GROUPS) or
+                any(m.get("title") or m.get("instructions") for m in members)):
+            raise ValueError("请更新 iPhone 应用后再编辑，以保留现有成员和职责")
     check(config["lead"])
     check(config["scout"])
-    for role in ("supervisors", "executors"):
-        if not isinstance(config[role], list):
-            raise ValueError("请指定执行人与监督人")
-        for member in config[role]:
+    for role in ("supervisors", "executors", *EXTRA_GROUPS):
+        group = config.get(role, [])
+        if not isinstance(group, list) or len(group) > 32:
+            raise ValueError("请检查团队人数")
+        for member in group:
             check(member)
 
 
@@ -67,6 +83,7 @@ class Service:
     def __init__(self, directory: Path, show_pair: Callable[[str], None], runner=None):
         self.directory = directory
         self.identity = Identity(directory, show_pair)
+        self.remote = Remote(directory, self.identity)
         self.runner = runner or harness.run
         self.engine = Engine(directory / "work.sqlite3", self.execute)
         self.projects = {}
@@ -103,6 +120,7 @@ class Service:
         return dict(
             deviceId=self.identity.device_id, name=self.identity.name, version=__version__,
             protocolVersion=PROTOCOL, updatedAt=int(time.time()), urls=self.urls,
+            teamVersion=2, remote=self.remote.state(),
             harnesses=list(self.tools.values()), tasks=self.engine.tasks(), usage=self.usage + self.engine.usage(),
             projects=[dict(item, config=self.engine.config(key)) for key, item in self.projects.items()],
         )
@@ -159,14 +177,31 @@ class Service:
         token = self.identity.pair(args.get("code"))
         if token is None:
             return error("配对码无效或已过期", 403)
+        self.remote.reset()
         return web.json_response({"token": token, "deviceId": self.identity.device_id})
 
     async def revoke(self, request):
         self.identity.revoke()
+        self.remote.reset()
         return web.json_response({"ok": True})
 
+    async def configure_remote(self, request):
+        args = await body(request)
+        if args.keys() != {"access"} or not isinstance(args["access"], str):
+            raise ValueError("请检查中继设置")
+        auth = request.headers.get("Authorization", "")
+        if not self.identity.authorized(auth):
+            return error("请重新扫码配对", 401)
+        try:
+            result = await self.remote.configure(auth, args["access"])
+        except OSError:
+            return error("无法访问 Windows 凭据管理器", 503)
+        return web.json_response(result)
+
     async def state(self, request):
-        return web.json_response(self.snapshot())
+        return web.json_response(self.snapshot(), dumps=lambda value: json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ))
 
     async def refresh(self, request):
         await self.scan()
@@ -183,7 +218,7 @@ class Service:
         if pid:
             cwd = str(self.project(pid))
             if request.method == "PUT":
-                validate_team(args, self.tools)
+                validate_team(args, self.tools, self.engine.config(pid))
                 self.engine.save_config(pid, cwd, args)
             else:
                 if self.engine.config(pid) is None:
@@ -229,9 +264,11 @@ class Service:
 
     def application(self):
         app = web.Application(middlewares=[self.protect], client_max_size=128 * 1024)
+        app.on_cleanup.append(self.remote.shutdown)
         app.add_routes([
             web.post("/v1/pair", self.pair), web.delete("/v1/pair", self.revoke),
             web.get("/v1/state", self.state), web.post("/v1/refresh", self.refresh),
+            web.put("/v1/remote", self.configure_remote),
             web.put("/v1/projects/{project}/config", self.change),
             web.post("/v1/projects/{project}/tasks", self.change),
             web.post("/v1/tasks/{task}/decision", self.change),
@@ -256,6 +293,7 @@ async def run(data_dir: Path, show_pair, ready, stopping):
     scanner, initial = None, None
     try:
         await web.TCPSite(listener, "0.0.0.0", network.PORT, ssl_context=owner.tls).start()
+        service.remote.restore()
         ready()
         # Discovery must finish before a scheduled job checks directory identity.
         initial = asyncio.create_task(service.scan())

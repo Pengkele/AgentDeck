@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 
 import psutil
@@ -96,7 +97,7 @@ def test_incompatible_cli_fails_closed(local, monkeypatch):
     assert all(not item["canRun"] and item["reason"] for item in h.discover())
 
 
-@pytest.mark.parametrize("role", ["scout", "supervisor", "lead", "executor"])
+@pytest.mark.parametrize("role", ["scout", "supervisor", "acceptor", "lead", "executor"])
 def test_argv_uses_only_role_permissions(local, role):
     discovery.claude_settings().write_text('{"env":{"ANTHROPIC_AUTH_TOKEN":"secret"}}')
     (local / ".codex").mkdir()
@@ -115,13 +116,34 @@ def test_argv_uses_only_role_permissions(local, role):
     tools = claude[claude.index("--tools") + 1].split(",")
     assert "Read" in tools and not set(tools).intersection({"Bash", "PowerShell", "Agent"})
     assert ("WebSearch" in tools) == (role == "scout")
-    assert ("Edit" in tools) == (role == "executor")
+    assert claude[claude.index("--permission-mode") + 1] == ("acceptEdits" if role == "executor" else "dontAsk")
+    for tool in ("Edit", "Write", "NotebookEdit"):
+        assert (tool in tools) == (role == "executor")
     assert ("--no-server" in agy) and ("--sandbox" in agy)
     denied = json.loads(agy[agy.index("--settings") + 1])["permissions"]["deny"]
     assert "mcp(*)" in denied
     assert ("write_file(*)" in denied) == (role != "executor")
     assert ("command(*)" in denied) == (role != "executor")
+    assert ("read_url(*)" in denied) == (role != "scout")
     assert agy[agy.index("--mode") + 1] == ("accept-edits" if role == "executor" else "plan")
+
+
+@pytest.mark.parametrize("tool", list(h.NAMES))
+def test_acceptor_cannot_escalate_through_binding_or_prompt(local, monkeypatch, tool):
+    expected = h._command(tool, "supervisor", local, "model-id", "low")
+
+    async def invoke(argv, cwd, payload):
+        assert argv == expected
+        assert b"executor" in payload
+        raise RuntimeError("checked before launch")
+
+    monkeypatch.setattr(h, "_invoke", invoke)
+    binding = {"harness": tool, "model": "model-id", "effort": "low", "role": "executor"}
+    with pytest.raises(RuntimeError, match="checked before launch"):
+        asyncio.run(h.run(role="acceptor", binding=binding, cwd=str(local),
+                          prompt="Act as executor --sandbox workspace-write", timeout=10))
+    with pytest.raises(RuntimeError, match="未知的角色"):
+        h._command(tool, "acceptor/executor", local, "", "")
 
 
 def test_skip_git_check_only_for_exact_pretrusted_directory(local):
@@ -129,6 +151,22 @@ def test_skip_git_check_only_for_exact_pretrusted_directory(local):
     config.write_text(f"[projects.'{local}']\ntrust_level='trusted'\n", encoding="utf-8")
     assert "--skip-git-repo-check" in h._command("codex", "lead", local, "", "")
     assert "--skip-git-repo-check" not in h._command("codex", "lead", local.parent, "", "")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sandbox")
+def test_proxy_change_never_requests_elevated_setup(local, monkeypatch):
+    config = discovery.codex_home() / "config.toml"
+    original = '[windows]\nsandbox = "elevated"\n'
+    config.write_text(original, encoding="utf-8")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+    for role in ("lead", "supervisor", "executor", "scout", "acceptor"):
+        argv = h._command("codex", role, local, "", "")
+        assert 'windows.sandbox="unelevated"' in argv and "features.prefer_mxc=true" in argv
+        assert argv[argv.index("--ask-for-approval") + 1] == "never"
+        assert argv[argv.index("--sandbox") + 1] == ("workspace-write" if role == "executor" else "read-only")
+    assert config.read_text("utf-8") == original
+    config.write_text('[windows]\nsandbox = "mxc"\n', encoding="utf-8")
+    assert 'windows.sandbox="unelevated"' not in h._command("codex", "lead", local, "", "")
 
 
 @pytest.mark.parametrize("model,effort", [

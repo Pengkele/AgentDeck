@@ -202,3 +202,85 @@ async def test_update_requires_idle_and_valid_release(phone, monkeypatch, tmp_pa
     await request("POST", "update", json={"version": version})
     launch.assert_called_once_with(tmp_path / "signed.exe")
     assert host.draining
+
+
+async def test_large_roster_and_legacy_overwrite_protection(phone):
+    host, request, pid, *_ = phone
+    endpoint = f"projects/{pid}/config"
+    detail = dict(MEMBER, title="回归测试", instructions="验证" * 500)
+    team = dict(CONFIG, lead=detail, coLeads=[detail]*31, scout=detail, additionalScouts=[detail]*31,
+                supervisors=[detail]*32, executors=[detail]*32, acceptors=[detail]*32)
+    await request("PUT", endpoint, json=team)
+    result = await request("GET", "state")
+    assert result["teamVersion"] == 2 and result["projects"][0]["config"] == team
+    await request("PUT", endpoint, 400, json=CONFIG)
+    await request("PUT", endpoint, 400, json=dict(team, coLeads=[MEMBER]*32))
+    await request("PUT", endpoint, 400, json=dict(team, acceptors=[dict(MEMBER, role="executor")]))
+    await request("PUT", endpoint, 400, json=dict(team, additionalScouts=[dict(MEMBER, title="\n")]))
+    await request("PUT", endpoint, json=dict(CONFIG, coLeads=[], additionalScouts=[], acceptors=[]))
+    assert host.engine.config(pid)["acceptors"] == []
+
+
+async def test_relay_enable_from_trusted_phone_restart_disable_revoke(phone, monkeypatch):
+    from agentx import remote
+    host, request, *_ = phone
+    access = "A" * 43
+    vault = {remote.SITE_CREDENTIAL: access.encode()}
+    workers = []
+    monkeypatch.setattr(remote.vault, "read", vault.get)
+    monkeypatch.setattr(remote.vault, "write", vault.__setitem__)
+    monkeypatch.setattr(remote.vault, "delete", lambda key: vault.pop(key, None))
+
+    class Stub:
+        def __init__(self, directory, device_id, seed, credential, port, fingerprint):
+            assert credential == access and len(seed) == 32 and fingerprint == host.identity.fingerprint
+            self.stopped, self.status = asyncio.Event(), "online"
+            workers.append(self)
+
+        def stop(self):
+            self.stopped.set()
+
+        async def run(self):
+            await self.stopped.wait()
+
+    async def check(value):
+        if value != access:
+            raise ValueError("站点拒绝")
+
+    monkeypatch.setattr(remote.relay, "Relay", Stub)
+    monkeypatch.setattr(remote.relay, "check_access", check)
+    assert not host.remote.state()["enabled"]
+    await request("PUT", "remote", 400, json={"access": "invalid"})
+    await request("PUT", "remote", 400, json={"access": "B"*43})
+    assert workers == []
+    receipt = await request("PUT", "remote", json={"access": "automatic"})
+    assert receipt == {"access": access, "enabled": True}
+    state = await request("GET", "state")
+    assert state["remote"]["enabled"] and access not in str(state)
+    old = host.remote
+    await old.shutdown(None)
+    assert workers[0].stopped.is_set()
+    restored = remote.Remote(host.directory, Identity(host.directory, lambda _: None))
+    restored.restore()
+    assert restored.state()["enabled"] and len(workers) == 2
+    await restored.shutdown(None)
+    old.closing = False
+    await request("PUT", "remote", json={"access": ""})
+    assert not old.state()["enabled"] and old.target not in vault
+    await request("PUT", "remote", json={"access": access})
+    await request("DELETE", "pair")
+    assert workers[-1].stopped.is_set() and old.target not in vault
+
+
+async def test_relay_pairing_change_during_network_check(phone, monkeypatch):
+    from agentx import remote
+    host, request, *_ = phone
+
+    async def revoke(_access):
+        host.identity.revoke()
+
+    save = Mock()
+    monkeypatch.setattr(remote.vault, "write", save)
+    monkeypatch.setattr(remote.relay, "check_access", revoke)
+    await request("PUT", "remote", 400, json={"access": "x"*43})
+    assert not save.called and not host.remote.state()["enabled"]

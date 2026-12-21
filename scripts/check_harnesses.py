@@ -171,7 +171,7 @@ async def check(name: str, exe: Path, workspace: Path, server, role: str):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("names", nargs="+", choices=tuple(harness.NAMES))
-    parser.add_argument("--role", choices=("lead", "executor", "scout", "supervisor"), default="lead")
+    parser.add_argument("--role", choices=("lead", "executor", "scout", "supervisor", "acceptor"), default="lead")
     parser.add_argument("--probe-edits", action="store_true", help="Ask agy to write a disposable fixture file.")
     args = parser.parse_args()
     if args.probe_edits and args.names != ["agy"]:

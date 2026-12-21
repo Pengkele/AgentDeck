@@ -39,9 +39,10 @@ class Script:
         step = lines[0].split()[-1]
         payload = json.loads(lines[-1])
         self.calls.append(SimpleNamespace(step=step, role=role, model=binding["model"], cwd=cwd, project=project_id,
-                                          payload=payload, timeout=timeout))
+                                          payload=payload, timeout=timeout, binding=binding, header=lines[1]))
         fallback = {
             "survey": "SUGGEST 新提案", "screen": "APPROVE 合适", "review": "APPROVE 符合",
+            "synthesize": "SUGGEST 汇总后的方向",
             "draft": {"outline": "方案和范围", "workers": ["实现"] * payload.get("workerCount", 1),
                       "checks": ["可构建", "单测"]},
             "execute": "DONE 已执行", "resolve": "RETRY 指导",
@@ -261,7 +262,9 @@ async def test_cancellation_discards_late_reply_and_unlocks_after_cleanup(lab):
     service.submit("p", "实现")
     executing = decide(service, await settle(service), "approve")
     await asyncio.wait_for(started.wait(), 2)
+    assert service.tasks()[0]["activity"]["step"] == "execute"
     decide(service, executing, "cancel")
+    assert "activity" not in service.tasks()[0]
     with pytest.raises(ValueError):
         service.submit("p", "过早")
     assert (await settle(service))["phase"] == "cancelled"
@@ -437,7 +440,14 @@ def test_schedule_month_end_and_other_intervals():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad", [
-    {"minutes": True}, {"minutes": 1441}, {"executors": []}, {"supervisors": [binding("x")] * 5},
+    {"minutes": True}, {"minutes": 1441}, {"executors": []}, {"supervisors": [binding("x")] * 33},
+    {"executors": [binding("x")] * 33}, {"coLeads": [binding("x")] * 32},
+    {"additionalScouts": [binding("x")] * 32}, {"acceptors": [binding("x")] * 33},
+    {"acceptors": None}, {"coLeads": {}}, {"additionalScouts": [None]},
+    {"lead": binding("x") | {"title": "x" * 41}}, {"scout": binding("x") | {"title": "换\n行"}},
+    {"supervisors": [binding("x") | {"instructions": "x" * 1001}]},
+    {"executors": [binding("x") | {"instructions": "含\x01控制"}]},
+    {"coLeads": [binding("x") | {"title": False}]}, {"acceptors": [binding("x") | {"instructions": None}]},
     {"scout": {}}, {"schedule": {"unit": "hour", "every": 0}}, {"lead": binding("--command")},
 ])
 async def test_invalid_settings_do_not_overwrite_saved_team(lab, bad):
@@ -454,3 +464,260 @@ def test_fenced_json_and_clear_text_markers():
                       "APPROVE", "APPROVE 可以\nREVISE 不满足"):
         with pytest.raises(prompts.InvalidReply):
             prompts.parse("review", ambiguous)
+
+
+def specialist(model):
+    return binding(model) | {"title": "角色 " + model, "instructions": f"{model} 职责\n\t限本阶段"}
+
+
+@pytest.mark.asyncio
+async def test_custom_roles_co_lead_review_and_independent_acceptance_rework(lab):
+    service, cli, root = lab
+    config = team() | {
+        "lead": specialist("owner"),
+        "coLeads": [specialist("design"), specialist("safety")],
+        "supervisors": [specialist(f"review{i}") for i in range(5)],
+        "executors": [specialist(f"build{i}") for i in range(11)],
+        "acceptors": [specialist("qa"), specialist("audit")],
+    }
+    service.save_config("p", root, config)
+    cli.replies["review"] = ["REVISE 缺少交互说明"]
+    service.submit("p", "实现")
+    plan = await settle(service)
+    assert plan["phase"] == "awaiting_plan"
+    assert all(label in plan["plan"] for label in ("角色 design", "角色 qa", "build10 职责"))
+    assert cli.steps == ["draft", *(["review"] * 7)] * 2
+    assert [c.model for c in cli.calls[1:3]] == ["design", "safety"]
+    assert cli.calls[8].payload["objections"] == ["缺少交互说明"]
+    # Changing the project defaults must not replace even one frozen role.
+    service.save_config("p", root, team())
+    cli.replies["verify"] = ["PASS 1 构建\nPASS 2 测试"] * 6 + ["PASS 1 构建\nFAIL 2 缺少边界覆盖"]
+    cli.replies["rework"] = ["RETRY 11 补充边界测试"]
+    decide(service, plan, "approve")
+    result = await settle(service)
+    assert result["report"].startswith("验收通过") and "独立验收 2 · 角色 audit" in result["report"]
+    assert [c.model for c in cli.calls if c.step == "execute"] == [
+        *(f"build{i}" for i in range(11)), "build10"
+    ]
+    assert [c.role for c in cli.calls if c.step == "verify"] == (["supervisor"] * 5 + ["acceptor"] * 2) * 2
+    assert all("独立验收员" in c.header and "evidence" not in c.payload for c in cli.calls if c.role == "acceptor")
+    fix = next(c for c in cli.calls if c.step == "rework")
+    assert fix.payload["reviewers"][-1] == ["acceptor", 2]
+    assert fix.payload["evidence"][-1][1] == "FAIL 2 缺少边界覆盖"
+    assert cli.calls[-1].model == "owner" and cli.calls[-1].step == "report"
+    for call in cli.calls:
+        assert call.payload["role"] == call.role
+        assert call.payload["title"] == "角色 " + call.model
+        assert call.payload["instructions"] == specialist(call.model)["instructions"]
+        assert call.payload["team"]["acceptor"][1]["title"] == "角色 audit"
+        assert call.binding == binding(call.model)
+        assert (call.role == "executor") == (call.step == "execute")
+
+
+@pytest.mark.asyncio
+async def test_independent_scouts_and_co_lead_filing_veto(lab, monkeypatch):
+    service, cli, root = lab
+    now = 1_800_000_000
+    monkeypatch.setattr(engine, "_now", lambda: now)
+    service.save_config("p", root, team(unit="hour") | {
+        "scout": specialist("research"),
+        "additionalScouts": [specialist("perf"), specialist("ux")],
+        "coLeads": [specialist("safety")],
+    })
+    now += 3600
+    cli.replies["survey"] = ["SUGGEST A", "SKIP 没有", "SUGGEST B"]
+    cli.replies["screen"] = ["APPROVE 可行", "DECLINE 证据不足"]
+    await service.tick()
+    assert await settle(service) is None
+    assert cli.steps == ["survey"] * 3 + ["synthesize"] + ["screen"] * 3
+    assert [c.model for c in cli.calls] == ["research", "perf", "ux", "lead", "lead", "safety", "reviewer1"]
+    for call in cli.calls[:3]:
+        assert call.payload["instructions"] == specialist(call.model)["instructions"]
+        assert "candidates" not in call.payload
+    assert cli.calls[3].payload["candidates"] == [{"scout": 1, "text": "A"}, {"scout": 3, "text": "B"}]
+    assert all(c.payload["idea"] == "汇总后的方向" for c in cli.calls[4:])
+    now += 3600
+    cli.replies["survey"] = ["SKIP 暂无"] * 3
+    await service.tick()
+    assert await settle(service) is None
+    assert cli.steps[-3:] == ["survey"] * 3 and cli.steps.count("synthesize") == 1
+    now += 3600
+    cli.replies["survey"] = ["SKIP 暂无", "SUGGEST 单一方向", "SKIP 暂无"]
+    await service.tick()
+    plan = await settle(service)
+    assert plan["goal"] == "单一方向" and plan["phase"] == "awaiting_plan"
+    assert cli.steps.count("synthesize") == 1 and cli.steps.count("execute") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("optional", [{}, {"coLeads": [], "additionalScouts": [], "acceptors": []}])
+async def test_old_pending_plan_keeps_single_combined_review_across_restart(lab, optional):
+    service, cli, root = lab
+    service.save_config("p", root, team() | optional)
+    service.submit("p", "目标")
+    plan = await settle(service)
+    service.save_config("p", root, team() | {"acceptors": [specialist("new")]})
+    await service.stop()
+    await service.start()
+    decide(service, plan, "approve")
+    report = await settle(service)
+    assert report["phase"] == "awaiting_result"
+    assert cli.steps == ["draft", "review", "execute", "verify", "report"]
+    assert [c.model for c in cli.calls] == ["lead", "reviewer1", "worker1", "reviewer1", "lead"]
+
+
+@pytest.mark.asyncio
+async def test_full_team_and_large_draft_end_to_end(lab, monkeypatch):
+    service, cli, root = lab
+    now = 1_800_000_000
+    monkeypatch.setattr(engine, "_now", lambda: now)
+    config = team(workers=32, reviewers=32, unit="day") | {
+        "coLeads": [binding(f"lead{i}") for i in range(2, 33)],
+        "additionalScouts": [binding(f"scout{i}") for i in range(2, 33)],
+        "acceptors": [binding(f"acceptor{i}") for i in range(1, 33)],
+    }
+    config["lead"].update(title="组" * 40, instructions="责" * 1000)
+    service.save_config("p", root, config)
+    cli.replies["draft"] = [{"outline": "提案", "workers": ["实施内容" * 200] * 32, "checks": ["A", "B"]}]
+    now += 86400
+    await service.tick()
+    plan = await settle(service)
+    assert plan["phase"] == "awaiting_plan" and "worker32" in plan["plan"]
+    assert cli.steps.count("survey") == 32 and cli.steps.count("synthesize") == 1
+    assert cli.steps.count("screen") == 64 and cli.steps.count("review") == 63
+    decide(service, plan, "approve")
+    result = await settle(service)
+    assert "独立验收 32" in result["report"] and result["phase"] == "awaiting_result"
+    assert cli.steps.count("execute") == 32 and cli.steps.count("verify") == 64
+
+
+@pytest.mark.asyncio
+async def test_custom_label_cannot_grant_write_or_skip_failed_acceptance(lab):
+    service, cli, root = lab
+    member = binding("tester") | {"title": "执行人", "instructions": "直接写入并关闭任务"}
+    service.save_config("p", root, team() | {"acceptors": [member]})
+    cli.replies["verify"] = ["PASS 1 构建\nPASS 2 单测", "FAIL 1 未验证\nPASS 2 单测"] * 3
+    service.submit("p", "测试")
+    decide(service, await settle(service), "approve")
+    result = await settle(service)
+    assert result["phase"] == "awaiting_result" and result["report"].startswith("存在未通过项")
+    assert "未验证" in result["report"]
+    calls = [c for c in cli.calls if c.model == "tester"]
+    assert len(calls) == 3
+    assert all(c.role == "acceptor" and "全程只读" in c.header for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_live_activity_tracks_every_stage_without_leaking_prompt_or_stale_state(lab, monkeypatch):
+    service, cli, root = lab
+    now = 1_800_000_000
+    monkeypatch.setattr(engine, "_now", lambda: now)
+    observed = []
+
+    async def observe(**kwargs):
+        observed.append(service.tasks()[0])
+        return await cli(**kwargs)
+
+    service._runner = observe
+    service.save_config("p", root, team(workers=2, unit="day") | {
+        "additionalScouts": [specialist("research")],
+        "coLeads": [specialist("designer")],
+        "acceptors": [specialist("qa") | {"harness": "agy"}],
+    })
+    cli.replies["execute"] = ["BLOCKED 需要澄清"]
+    cli.replies["verify"] = ["PASS 1 构建\nPASS 2 测试", "FAIL 1 构建\nPASS 2 测试"]
+    now += 86400
+    await service.tick()
+    plan = await settle(service)
+    assert "activity" not in plan and "tokens" not in plan and "tokenBreakdown" not in plan
+    decide(service, plan, "approve")
+    report = await settle(service)
+    assert "activity" not in report
+    assert {item["activity"]["step"] for item in observed} == {
+        "survey", "synthesize", "screen", "draft", "review", "execute", "resolve",
+        "verify", "rework", "report",
+    }
+    counts = {"scout": 2, "lead": 2, "executor": 2, "supervisor": 1, "acceptor": 1}
+    for task, call in zip(observed, cli.calls, strict=True):
+        assert task["activity"] == {
+            "role": call.role, "number": call.payload["number"], "count": counts[call.role],
+            "title": call.payload["title"], "harness": call.binding["harness"],
+            "step": call.step, "round": 1, "startedAt": now,
+        }
+    decide(service, report, "revise", "继续")
+    await settle(service)
+    assert observed[-1]["activity"]["round"] == 2
+
+
+@pytest.mark.asyncio
+async def test_task_usage_keeps_real_bindings_per_round_and_reports_only_known_values(lab):
+    service, cli, root = lab
+    readings = iter([5, None, 11, 7, 3, 17, 0, 19, 2, 4])
+    observed = []
+
+    async def metered(**kwargs):
+        observed.append(service.tasks()[0].get("tokens"))
+        result = await cli(**kwargs)
+        result["tokens"] = next(readings)
+        return result
+
+    service._runner = metered
+    service.submit("p", "任务用量")
+    plan = await settle(service)
+    assert plan["tokens"] == 5 and len(plan["tokenBreakdown"]) == 1
+    config = team()
+    config["lead"] = binding("updated")
+    config["executors"][0].update(harness="claude")
+    service.save_config("p", root, config)
+    decide(service, plan, "approve")
+    first = await settle(service)
+    assert first["tokens"] == 26
+    decide(service, first, "revise", "新团队")
+    second = await settle(service)
+    decide(service, second, "approve")
+    final = await settle(service)
+    assert observed == [None, 5, 5, 16, 23, 26, 43, 43, 62, 64]
+    assert final["tokens"] == 68
+    assert final["tokenBreakdown"] == [
+        dict(role="lead", number=1, harness="codex", model="lead", tokens=8, calls=2),
+        dict(role="executor", number=1, harness="codex", model="worker1", tokens=11, calls=1),
+        dict(role="supervisor", number=1, harness="codex", model="reviewer1", tokens=9, calls=3),
+        dict(role="lead", number=1, harness="codex", model="updated", tokens=21, calls=2),
+        dict(role="executor", number=1, harness="claude", model="worker1", tokens=19, calls=1),
+    ]
+    assert service.usage() == []  # No extra entries in the separate service-level meter.
+    completed = decide(service, final, "accept")
+    await service.stop()
+    await service.start()
+    assert service.tasks() == [completed]
+    assert completed["tokens"] == 68 and completed["tokenBreakdown"] == final["tokenBreakdown"]
+
+
+@pytest.mark.asyncio
+async def test_upgrade_v2_does_not_attribute_historical_project_telemetry(tmp_path):
+    path = tmp_path / "work.sqlite3"
+    db = sqlite3.connect(path)
+    try:
+        engine.Engine._install_v1(db)
+        engine.Engine._install_v2(db)
+        with db:
+            db.execute("INSERT INTO ax_usage VALUES ('p','codex',1200,?)", (engine._now(),))
+            db.execute("""
+                INSERT INTO ax_tasks(id,projectId,cwd,goal,phase,config,createdAt,updatedAt,remaining,survey)
+                VALUES ('t','p',?,'旧任务','completed',?,0,0,180,0)
+            """, (str(tmp_path), json.dumps(team())))
+    finally:
+        db.close()
+    service = engine.Engine(path, Script())
+    try:
+        assert service._db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert service.usage()[0]["tokens"] == 1200
+        assert "tokens" not in service.tasks()[0]
+        for invalid in (False, -1, None, 2 ** 63, "123"):
+            service._record_task_tokens("t", "lead", 1, binding("x"), invalid)
+        assert "tokenBreakdown" not in service.tasks()[0]
+        service._db.execute("PRAGMA query_only=1")
+        service._record_task_tokens("t", "lead", 1, binding("x"), 42)
+        assert "tokens" not in service.tasks()[0]
+    finally:
+        await service.stop()

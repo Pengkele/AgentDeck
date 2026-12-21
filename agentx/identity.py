@@ -79,6 +79,13 @@ class Identity:
         return self._digest is not None
 
     @property
+    def pairing_id(self):
+        """An opaque local handle for credentials bound to this exact pairing."""
+        if self._digest is not None:
+            return hashlib.sha256(b"AgentX/owner/v1/" + self._digest).hexdigest()
+        return None
+
+    @property
     def active(self):
         return bool(self._code and self._clock() < self._until)
 
