@@ -956,8 +956,8 @@ final class AgentStore: ObservableObject {
                 updated.pendingStreamOff = nil
                 clearCheck(id)
             } else if let allowed = value.remote?.streamEnabled {
-                if allowed && current.streamEnabled == nil && current.relayOptOut != true {
-                    // Only a trusted, pinned LAN state may import PC consent.
+                if allowed && current.canImportStreamConsent {
+                    // A fresh pinned LAN state can confirm a later PC opt-in.
                     updated.streamEnabled = true
                 } else if !allowed {
                     updated.pendingStreamOff = nil

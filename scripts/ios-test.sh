@@ -6,6 +6,9 @@ cd "$(dirname "$0")/.."
 build="$PWD/build/ios"
 shots="$build/screenshots"
 fixture="$build/PinTest.json"
+consent="ios/AgentX/AgentXStreamConsent.bin"
+# Only this script may create the disposable simulator resource.
+[[ ! -e "$consent" ]]
 mkdir -p "$shots"
 
 # Pick an installed iPhone/runtime pair without hardcoding Xcode image models.
@@ -25,7 +28,7 @@ print(*max(choices)[2:])
 device="$(xcrun simctl create AgentX-CI "$model" "$runtime")"
 cleanup() {
   if [[ -n "${server:-}" ]]; then kill "$server" 2>/dev/null || true; fi
-  rm -f "$fixture"
+  rm -f "$fixture" "$consent"
   xcrun simctl delete "$device" || true
 }
 trap cleanup EXIT
@@ -44,7 +47,7 @@ done
 [[ -s "$fixture" ]]
 
 # Scope the loopback exception to the simulator's debug build.
-python3 - "$build/TestApp.plist" "$fixture" <<'PY'
+python3 - "$build/TestApp.plist" "$fixture" "$consent" <<'PY'
 from pathlib import Path
 import json, os, plistlib, sys, uuid
 plist = plistlib.loads(Path("ios/Config/App.plist").read_bytes())
@@ -56,6 +59,19 @@ if fixture_id := os.getenv("AGENTX_STREAM_FIXTURE"):
     if demo.version != 4 or str(demo) != fixture_id:
         raise SystemExit("Only a synthetic fixture UUIDv4 is permitted")
     plist["AgentXStreamFixture"] = str(demo)
+    # Simulate a locally prepared package. This uses only a public throwaway
+    # UUID, with no access to a Windows credential, directory or real device.
+    import base64, hashlib, hmac, secrets, time
+    seed = hashlib.sha256(("AgentX/simulator-only/v1/" + str(demo)).encode()).digest()
+    ikm = hashlib.sha256(base64.urlsafe_b64encode(seed).rstrip(b"=")).digest()
+    salt = secrets.token_bytes(32)
+    # RFC 5869 test vector, one output block, standard library only.
+    prk = hmac.digest(salt, ikm, "sha256")
+    key = hmac.digest(prk, b"AgentX/relay/v2/stream-consent/v1" + bytes([1]), "sha256")
+    header = bytes([1]) + int(time.time()).to_bytes(8, "big") + salt
+    target = b"AgentX/consent/ppng.io/v1/" + str(demo).encode() + b"/" + b"0" * 64
+    with Path(sys.argv[3]).open("xb") as f:
+        f.write(header + hmac.digest(key, header + target, "sha256"))
 Path(sys.argv[1]).write_bytes(plistlib.dumps(plist))
 PY
 (cd ios && xcodegen generate --spec project.yml)
@@ -67,6 +83,11 @@ options=(-project ios/AgentX.xcodeproj -scheme AgentX
 xcodebuild "${options[@]}" build-for-testing
 app="$build/Simulator/Build/Products/Debug-iphonesimulator/AgentX.app"
 /usr/libexec/PlistBuddy -c 'Print :AgentXTLSFixture:pin' "$app/Info.plist" >/dev/null
+if [[ -n "${AGENTX_STREAM_FIXTURE:-}" ]]; then
+  cmp "$consent" "$app/AgentXStreamConsent.bin"
+else
+  [[ ! -e "$app/AgentXStreamConsent.bin" ]]
+fi
 xcrun simctl install "$device" "$app"
 echo "Starting screen capture at $(date -u)"
 for color in light dark; do

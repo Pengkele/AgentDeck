@@ -36,7 +36,7 @@ class SimulatorPeer(stream.Stream):
             self.calls.append("read")
             state = dict(
                 deviceId=self.identifier, name="Synthetic " + str(len(self.calls)),
-                protocolVersion=1, version="2.1.3", updatedAt=int(time.time()),
+                protocolVersion=1, version="2.1.4", updatedAt=int(time.time()),
                 harnesses=[], projects=[], tasks=[], usage=[],
                 remote=dict(enabled=False, status="disabled", streamEnabled=True, streamStatus="online"),
             )
@@ -49,8 +49,8 @@ class SimulatorPeer(stream.Stream):
             return 200, b'{"ok":true}'
         return 400, b'{}'
 
-    async def _deliver(self, client, item, capacity):
-        await super()._deliver(client, item, capacity)
+    async def _deliver(self, client, item, capacity, event=None):
+        await super()._deliver(client, item, capacity, event)
         if self.calls == ["read", "approve", "read"] and self.status == "online":
             self.done.set()
 

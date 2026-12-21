@@ -10,10 +10,17 @@ struct DeviceCredential: Codable, Hashable, Sendable {
     var mode: ConnectionMode? = nil
     var relayOptOut: Bool? = nil
     var relayVersion: Int? = nil
-    // nil is a legacy pairing. Only a verified direct read can import the
-    // Windows owner's explicit opt-in. A phone-side opt-out always wins.
+    // nil is a legacy pairing. A pinned direct read or a signed opt-in for
+    // this exact pairing can import the Windows owner's explicit permission.
     var streamEnabled: Bool? = nil
     var pendingStreamOff: Bool? = nil
+    // Keep this after a subsequent direct sync clears streamEnabled. An
+    // installed proof must not enable the same channel again on next launch.
+    var streamConsentIssuedAt: UInt64? = nil
+
+    var canImportStreamConsent: Bool {
+        streamEnabled == nil && pendingStreamOff != true && relayOptOut != true && mode != .local
+    }
 
     var hasRelay: Bool {
         guard let access = relayAccess, access != token else { return false }
@@ -102,31 +109,64 @@ enum DeviceStorage {
             // Password queries can only retrieve one secret at a time.
             guard let account = record[kSecAttrAccount as String] as? String,
                   UUID(uuidString: account) != nil else { throw AgentError.credentials }
-            var lookup = query(account)
-            lookup[kSecMatchLimit as String] = kSecMatchLimitOne
-            lookup[kSecReturnData as String] = true
-            var value: CFTypeRef?
-            guard SecItemCopyMatching(lookup as CFDictionary, &value) == errSecSuccess,
-                  let data = value as? Data,
-                  let credential = try? JSONDecoder().decode(DeviceCredential.self, from: data),
-                  credential.device.id == account else { throw AgentError.credentials }
-            return credential
+            return try credential(for: account)
         }.sorted { $0.device.name.localizedStandardCompare($1.device.name) == .orderedAscending }
     }
 
-    // Keychain and cached state reads may block; keep them off the UI executor.
+    private static func credential(for account: String) throws -> DeviceCredential {
+        var lookup = query(account)
+        lookup[kSecMatchLimit as String] = kSecMatchLimitOne
+        lookup[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        guard SecItemCopyMatching(lookup as CFDictionary, &value) == errSecSuccess,
+              let data = value as? Data,
+              let credential = try? JSONDecoder().decode(DeviceCredential.self, from: data),
+              credential.device.id == account else { throw AgentError.credentials }
+        return credential
+    }
+
+    // Keep blocking reads off the UI executor and serialize simultaneous
+    // app launch and background restores through the same migration.
+    private actor Restorer {
+        func load() throws -> [(DeviceCredential, Cache?)] {
+            let consent = StreamConsent.bundled()
+            return try DeviceStorage.credentials().map { stored in
+                (DeviceStorage.importing(consent, for: stored), DeviceStorage.cached(stored.device.id))
+            }
+        }
+    }
+    private static let restorer = Restorer()
+
     static func restore() async throws -> [(DeviceCredential, Cache?)] {
-        try credentials().map { ($0, cached($0.device.id)) }
+        try await restorer.load()
     }
 
     static func save(_ credential: DeviceCredential) throws {
+        try write(credential, allowInsert: true)
+    }
+
+    // Update only the pairing we just restored. Never recreate a missing
+    // Keychain item or enable a route in memory when persistence failed.
+    static func importing(_ consent: StreamConsent?, for stored: DeviceCredential) -> DeviceCredential {
+        guard let updated = consent?.applying(to: stored) else { return stored }
+        do {
+            let latest = try credential(for: stored.device.id)
+            guard latest == stored else { return latest }
+            try write(updated, allowInsert: false)
+            return updated
+        } catch {
+            return stored
+        }
+    }
+
+    private static func write(_ credential: DeviceCredential, allowInsert: Bool) throws {
         let request = query(credential.device.id)
         let attributes: [String: Any] = [
             kSecValueData as String: try JSONEncoder().encode(credential),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
         var status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound {
+        if status == errSecItemNotFound && allowInsert {
             let record = request.merging(attributes) { _, new in new }
             status = SecItemAdd(record as CFDictionary, nil)
         }

@@ -24,3 +24,4 @@ dist/
 *.exe
 *.sqlite*
 *.log
+AgentXStreamConsent.bin

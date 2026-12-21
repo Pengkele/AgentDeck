@@ -30,6 +30,8 @@ def verify_ipa(path: Path, *, widgets: bool) -> tuple[str, str]:
             raise ValueError("Corrupt IPA")
         base = "Payload/AgentX.app/"
         names = set(ipa.namelist())
+        if any(item.rsplit("/", 1)[-1].lower() == "agentxstreamconsent.bin" for item in names):
+            raise ValueError("Local pairing consent must not be distributed")
         info = _device_plist(ipa.read(base + "Info.plist"))
         pair = info["CFBundleShortVersionString"], info["CFBundleVersion"]
         if (info["CFBundleIdentifier"] != IOS_ID or info["DTPlatformName"] != "iphoneos"

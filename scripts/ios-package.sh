@@ -5,6 +5,10 @@ cd "$(dirname "$0")/.."
 
 root="$PWD"
 output="$root/dist/ios"
+if [[ -e "ios/AgentX/AgentXStreamConsent.bin" ]]; then
+  echo "Remove any simulator-only consent fixture before building public packages."
+  exit 1
+fi
 build="$root/build/ios"
 mkdir -p "$output" "$build"
 number="${BUILD_NUMBER:-$((10 + ${GITHUB_RUN_NUMBER:-0}))}"
@@ -40,7 +44,7 @@ for variant in Sideloadly Widgets; do
     echo "Unexpected device family. AgentX targets iPhone only."
     exit 1
   fi
-  [[ -x "$app/AgentX" && -f "$app/Assets.car" ]]
+  [[ -x "$app/AgentX" && -f "$app/Assets.car" && ! -e "$app/AgentXStreamConsent.bin" ]]
   xcrun lipo "$app/AgentX" -verify_arch arm64
 
   extension="$app/PlugIns/AgentXWidget.appex"
