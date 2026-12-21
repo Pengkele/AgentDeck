@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from . import prompts, team_progress
+from . import handoff, prompts, team_progress
+from .availability import Unavailable, has_peer, network_failure
 
 
 _PUBLIC = "id projectId goal phase plan report revision updatedAt createdAt round".split()
@@ -138,6 +139,7 @@ class Engine:
                 )
             """)
             team_progress.install(conn)
+            handoff.install(conn)
             return conn
         except Exception:
             conn.close()
@@ -494,6 +496,7 @@ class _Round:
         self.engine, self.row, self.deadline = engine, row, deadline
         self.config = json.loads(row["config"])
         self.members = team_progress.roster(self.config)
+        self.rotation = handoff.Rotation(engine._db, row)
         self.workers = len(self.members["executor"])
         self.reviewers = [("lead", n) for n in range(2, len(self.members["lead"]) + 1)]
         self.reviewers.extend(("supervisor", n) for n in range(1, len(self.members["supervisor"]) + 1))
@@ -522,36 +525,74 @@ class _Round:
         self.row = self.engine._change(self.row, phase, **fields)
 
     async def _ask(self, step, role, number=1, **context):
+        # One logical duty can be served by several successive CLI sessions.
+        # Never change its role, instructions, task revision or deadline.
+        while True:
+            self._guard()
+            actor = self.rotation.choose(self.members, role, number, step)
+            try:
+                answer = await self._invoke(step, role, number, actor, context)
+            except Unavailable as exc:
+                self._guard()
+                self.rotation.record(self.engine._db, role, number, actor, step, exc.kind)
+                await asyncio.sleep(0)  # Pending cancellation wins before another process starts.
+                continue
+            if actor != number:
+                self.rotation.record(self.engine._db, role, number, actor, step, "served")
+            return answer
+
+    async def _invoke(self, step, role, number, actor, context):
         self._guard()
-        binding = self.members[role][number - 1]
+        binding = self.members[role][actor - 1]
+        duty = self.members[role][number - 1]
+        if actor != number:
+            context = dict(context, handoff=dict(
+                assigned=number, acting=actor, cause=self.rotation.unavailable[role, number],
+            ))
         # Custom duties are prompt data only. They never select a command or a permission.
         message = prompts.prompt(
             step, goal=self.row["goal"], role=role, number=number, team=self.roster,
-            title=binding.get("title", ""), instructions=binding.get("instructions", ""), **context,
+            title=duty.get("title", ""), instructions=duty.get("instructions", ""), **context,
         )
         task_id = self.row["id"]
         # Progress is ephemeral and never changes an approval revision. It cannot
         # survive cancellation, a failed CLI invocation or a host restart.
         activity = dict(
-            role=role, number=number, count=len(self.members[role]), title=binding.get("title", ""),
+            role=role, number=actor, count=len(self.members[role]), title=binding.get("title", ""),
             harness=binding["harness"], step=step, round=self.row["round"], startedAt=_now(),
         )
+        if actor != number:
+            activity.update(assignedNumber=number, title="接替" + self.rotation.name(role, number))
         team_progress.begin(self.engine._db, self.row, activity)
         self.engine._activities[task_id] = activity
         started_ns = time.monotonic_ns()
         answer, elapsed_ms, cancelled = None, None, False
         try:
-            result = await self.engine._runner(
-                role=role, binding={key: binding[key] for key in ("harness", "model", "effort")},
-                cwd=self.row["cwd"], project_id=self.row["projectId"],
-                prompt=message, timeout=self._remaining(),
-            )
+            try:
+                available = any(n != actor and (role, n) not in self.rotation.unavailable
+                                for n in range(1, len(self.members[role]) + 1))
+                with has_peer.set(available):
+                    result = await self.engine._runner(
+                        role=role, binding={key: binding[key] for key in ("harness", "model", "effort")},
+                        cwd=self.row["cwd"], project_id=self.row["projectId"],
+                        prompt=message, timeout=self._remaining(),
+                    )
+            except ConnectionError as exc:
+                if not network_failure(exc):
+                    raise RuntimeError("本机命令行通信失败") from None
+                raise Unavailable("connection") from None
             elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
-            self.engine._record_task_tokens(task_id, role, number, binding, result.get("tokens"))
+            self.engine._record_task_tokens(task_id, role, actor, binding, result.get("tokens"))
             self._guard()  # Ignore a late reply even if the runner swallowed cancellation.
             count = len(self.plan["checks"]) if step == "verify" else self.workers
             answer = prompts.parse(step, result.get("text"), count)
             return answer
+        except Unavailable as exc:
+            # Some clients report partial usage on an interrupted stream.
+            if exc.tokens is not None:
+                elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
+                self.engine._record_task_tokens(task_id, role, actor, binding, exc.tokens)
+            raise
         except prompts.InvalidReply as error:
             raise prompts.InvalidReply(f"{role} · {error}") from error
         except asyncio.CancelledError:
@@ -619,7 +660,8 @@ class _Round:
             objections = [_short(v["text"], 28000 // len(votes)) for v in votes if v["action"] != "approve"]
             if not objections:
                 self._advance("awaiting_plan", running=0, remaining=self._remaining(),
-                              plan=prompts.plan_text(self.plan, self.config), proposal=_encode(self.plan))
+                              plan=prompts.plan_text(self.plan, self.config) + self.rotation.summary(),
+                              proposal=_encode(self.plan))
                 return
         raise RuntimeError("负责人和监督人多次讨论后仍未达成一致")
 
@@ -627,7 +669,10 @@ class _Round:
         for attempt in range(_MAX_CORRECTIONS + 1):
             answer = await self._ask("execute", "executor", worker, approved=self.plan,
                                      direction=direction, work=_work_summary(work))
-            work.append({"worker": worker, **answer})
+            event = {"worker": worker, **answer}
+            if actor := self.rotation.coverage.get(("executor", worker, "execute")):
+                event["acting"] = actor
+            work.append(event)
             if answer["action"] == "done":
                 return ""
             if attempt == _MAX_CORRECTIONS:
@@ -649,8 +694,12 @@ class _Round:
             history = _work_summary(work)
             evidence = [await self._ask("verify", role, n, approved=self.plan, work=history)
                         for role, n in self.verifiers]
+            reviewers = [(role, self.rotation.coverage.get((role, n, "verify"), n))
+                         for role, n in self.verifiers]
             feedback = dict(approved=self.plan, work=history, evidence=_evidence_summary(evidence),
-                            reviewers=self.verifiers)
+                            reviewers=reviewers)
+            if reviewers != self.verifiers:
+                feedback["reviewDuties"] = self.verifiers
             passed = all(item.startswith("PASS ") for review in evidence for item in review)
             if blocked or passed or attempt == _MAX_CORRECTIONS:
                 break
@@ -669,8 +718,10 @@ class _Round:
         for (role, n), review in zip(self.verifiers, evidence, strict=True):
             kind = "监督" if role == "supervisor" else "独立验收"
             title = self.members[role][n - 1].get("title") or "验收记录"
-            lines.extend(["", f"{kind} {n} · {title}"])
+            actor = self.rotation.coverage.get((role, n, "verify"), n)
+            source = f" · 由{self.rotation.name(role, actor)}接替" if actor != n else ""
+            lines.extend(["", f"{kind} {n} · {title}{source}"])
             for item in review:
                 status, number, proof = item.split(" ", 2)
                 lines.append(f"{number}. {'通过' if status == 'PASS' else '未通过'}　{proof}")
-        self._advance("awaiting_result", running=0, report="\n".join(lines))
+        self._advance("awaiting_result", running=0, report="\n".join(lines) + self.rotation.summary())

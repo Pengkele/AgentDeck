@@ -14,6 +14,7 @@ import time
 from aiohttp import web
 
 from . import PROTOCOL, __version__, discovery, harness, network, updates, usage, windows
+from .availability import Unavailable
 from .engine import Engine
 from .harness_discovery import valid_effort, valid_model
 from .identity import Identity
@@ -158,9 +159,15 @@ class Service:
         except KeyError:
             raise RuntimeError("项目已移动、被替换或不再可用，请在手机上重新选择") from None
         tool = self.tools.get(kwargs["binding"]["harness"])
+        if tool and not tool["canRun"] and tool.get("unresponsive") is True:
+            raise Unavailable("connection")
         if not tool or not tool["canRun"]:
             raise RuntimeError("请检查电脑执行工具的可用状态")
-        result = await self.runner(cwd=cwd, **kwargs)
+        try:
+            result = await self.runner(cwd=cwd, **kwargs)
+        except Unavailable as exc:
+            self.engine.record_usage(project_id, tool["id"], exc.tokens)
+            raise
         self.engine.record_usage(project_id, tool["id"], result.get("tokens"))
         return result
 

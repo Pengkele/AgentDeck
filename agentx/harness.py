@@ -14,6 +14,7 @@ import re
 import signal
 import subprocess
 
+from .availability import Unavailable, blocked, has_peer, network_failure, provider_kind, stderr_kind
 from .harness_discovery import (
     NAMES, agy_variant, claude_settings, codex_home, discover, executable,
     read_settings, valid_effort, valid_model,
@@ -155,17 +156,19 @@ async def _feed(pipe, payload: bytes):
         pipe.close()
 
 
-async def _tail(pipe, limit: int) -> bytes:
+async def _tail(pipe, limit: int, monitor=None) -> bytes:
     """Drain even very large tool traces, retaining bounded final events only."""
     buf = bytearray()
     while chunk := await pipe.read(65536):
+        if monitor is not None:
+            monitor.feed(chunk, events=True)
         buf.extend(chunk)
         if len(buf) > 2 * limit:
             del buf[:-limit]
     return bytes(buf[-limit:])
 
 
-async def _invoke(argv: list[str], cwd: str, payload: bytes) -> tuple[int, bytes, bytes]:
+async def _invoke(argv: list[str], cwd: str, payload: bytes, monitor=None) -> tuple[int, bytes, bytes]:
     options = {}
     if os.name == "nt":
         options["creationflags"] = CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW
@@ -186,11 +189,19 @@ async def _invoke(argv: list[str], cwd: str, payload: bytes) -> tuple[int, bytes
                 proc = await launch
             raise
         if os.name == "nt":
+            if monitor is not None:
+                monitor.pid = proc.pid
             job = Job(proc.pid)
         pipes = asyncio.gather(
-            proc.wait(), _tail(proc.stdout, 4 << 20), _tail(proc.stderr, 32768),
+            proc.wait(), _tail(proc.stdout, 4 << 20, monitor), _tail(proc.stderr, 32768),
             _feed(proc.stdin, payload),
         )
+        if monitor is not None:
+            await asyncio.wait((pipes, monitor.trigger), return_when=asyncio.FIRST_COMPLETED)
+            if not pipes.done() and proc.returncode is None and monitor.trigger.done():
+                # The finally block closes the job and drains the old process
+                # before the coordinator is allowed to select another member.
+                raise Unavailable(monitor.trigger.result())
         code, stdout, stderr, _ = await asyncio.shield(pipes)
         return code, stdout, stderr
     finally:
@@ -215,8 +226,6 @@ def _error(raw: bytes) -> RuntimeError:
         return RuntimeError("该目录未被 Codex 信任，请先在电脑确认项目或选择其他执行工具")
     if any(s in data for s in (b"unauthorized", b"not logged in", b"authentication", b"invalid api key", b"401")):
         return RuntimeError("本机登录或 API 认证失败")
-    if any(s in data for s in (b"rate limit", b"quota", b"429", b"usage limit")):
-        return RuntimeError("账号额度或调用频率受限，请稍后重试")
     if any(s in data for s in (b"permission", b"sandbox", b"denied", b"forbidden")):
         return RuntimeError("工具权限受限，未获准完成操作")
     if b"model" in data or b"effort" in data:
@@ -238,37 +247,85 @@ def _tokens(harness: str, usage) -> int | None:
     return sum(values)
 
 
+def _failure(harness: str, envelope: dict, detail, stderr: bytes) -> RuntimeError:
+    kind = provider_kind(detail, envelope)
+    if kind and not blocked(stderr.decode("utf-8", "replace")):
+        return Unavailable(kind, tokens=_tokens(harness, envelope.get("usage")))
+    # This fallback can only produce a non-retryable, sanitized message.
+    if isinstance(detail, dict):
+        detail = detail.get("message")
+    message = detail.encode("utf-8", "replace") if isinstance(detail, str) else b""
+    return _error(stderr + b"\n" + message)
+
+
 def _parse(harness: str, stdout: bytes, stderr: bytes, code: int) -> dict:
-    if code:
-        raise _error(stderr + b"\n" + stdout[-4096:])
+    if code < 0 or code >= 128:
+        # Killed processes, Ctrl+C and native crashes can leave stale errors.
+        raise _error(stderr)
     text = usage = None
+    diagnostic = None
     completed = False
+    only_headers = True
     for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        diagnostic = None
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
+            only_headers = False
             continue
         if not isinstance(event, dict):
+            only_headers = False
             continue
+        tag = event.get("event" if harness == "agy" else "type")
+        if tag not in ("thread.started", "turn.started", "init"):
+            only_headers = False
+        if tag == "error":
+            # An intermediate reconnect event can precede a successful turn.
+            diagnostic = event
         if harness == "codex":
             kind, item = event.get("type"), event.get("item")
             if kind == "turn.failed":
-                raise _error(line)
+                raise _failure(harness, event, event.get("error", event.get("message")), stderr)
             if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
                 text = item.get("text")
             if kind == "turn.completed":
                 completed, usage = True, event.get("usage")
         elif harness == "claude" and event.get("type") == "result":
             if event.get("permission_denials"):
+                if code and stderr:
+                    raise _error(stderr)
                 raise RuntimeError("Claude Code 拒绝了所需工具，未获准完成操作")
             if event.get("is_error") or event.get("subtype") != "success":
-                raise _error(line)
+                if (event.get("is_error") is not True or event.get("safety_stops")
+                        or event.get("subtype") not in (None, "success", "error_during_execution")
+                        or event.get("terminal_reason") not in (None, "api_error")):
+                    raise _error(stderr)
+                detail = event.get("error")
+                if detail is None and event.get("terminal_reason") == "api_error":
+                    # Only an SDK-marked API failure may contain a diagnostic here.
+                    value = event.get("result")
+                    if isinstance(value, str) and value.startswith("API Error:"):
+                        detail = value
+                raise _failure(harness, event, detail, stderr)
             completed, text, usage = True, event.get("result"), event.get("usage")
         elif harness == "agy" and event.get("event") == "result":
             result = event.get("result")
+            if isinstance(result, dict) and result.get("status") == "ERROR":
+                raise _failure(harness, result, result.get("error"), stderr)
             if not isinstance(result, dict) or result.get("status") != "SUCCESS":
-                raise _error(line)
+                raise _error(stderr)
             completed, text, usage = True, result.get("response"), result.get("usage")
+    if code:
+        if not completed:
+            if diagnostic:
+                raise _failure(harness, diagnostic, diagnostic.get("error", diagnostic), stderr)
+            # Do not mistake stderr adjacent to malformed replies or tool output
+            # for a provider-level failure. Structured failures are handled above.
+            if only_headers and (kind := stderr_kind(stderr)):
+                raise Unavailable(kind)
+        raise _error(stderr)
     if not completed or not isinstance(text, str) or not text.strip():
         raise RuntimeError("未收到完整的代理回复")
     if re.search(r"(?:sk-[a-zA-Z0-9_-]{18,}|gh[pousr]_[a-zA-Z0-9]{20,}|Bearer\s+[a-zA-Z0-9_.-]{20,})", text):
@@ -286,7 +343,18 @@ async def run(*, role: str, binding: dict, cwd: str, prompt: str, timeout: float
             argv = await asyncio.to_thread(
                 _command, harness, role, Path(cwd), binding.get("model", ""), binding.get("effort", ""),
             )
-            code, out, err = await _invoke(argv, cwd, _input(harness, prompt))
+            try:
+                payload = _input(harness, prompt)
+                if os.name == "nt" and harness == "agy" and has_peer.get():
+                    from .agy_retry import observe
+                    async with observe(argv) as monitor:
+                        code, out, err = await _invoke(argv, cwd, payload, monitor)
+                else:
+                    code, out, err = await _invoke(argv, cwd, payload)
+            except ConnectionError as error:
+                if network_failure(error):
+                    raise Unavailable("connection") from None
+                raise RuntimeError("本机命令行通信失败") from None
             return _parse(harness, out, err, code)
     except TimeoutError:
         raise TimeoutError("代理运行超时，已停止相关进程") from None

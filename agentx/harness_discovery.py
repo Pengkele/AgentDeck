@@ -100,6 +100,12 @@ def _probe(exe: Path, *args: str) -> str:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return proc.stdout.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        # Only the liveness probe can signal an unresponsive executable.
+        # A missing capability, permission or login remains a hard failure.
+        if args == ("--version",):
+            raise
+        return ""
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -220,19 +226,24 @@ def _inspect(harness: str) -> dict | None:
     exe = executable(harness)
     if exe is None:
         return None
-    version = re.search(r"\b\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?", _probe(exe, "--version"))
+    timed_out = False
+    try:
+        version = re.search(r"\b\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?", _probe(exe, "--version"))
+    except subprocess.TimeoutExpired:
+        timed_out, version = True, None
     try:
         probe = {"codex": _codex, "claude": _claude, "agy": _agy}[harness]
         models, auth, reason, levels = probe(exe)
     except (OSError, TypeError, ValueError):
         models, auth, reason, levels = {}, "本机账号", "无法读取本机配置", []
-    if not version:
-        reason = "命令行未响应，请稍后刷新"
+    unresponsive = timed_out and not reason
+    if not version and not reason:
+        reason = "命令行未响应，请稍后刷新" if timed_out else "无法识别命令行版本，请检查安装"
     return {
         "id": harness, "name": NAMES[harness], "version": version[0] if version else "",
         "models": [{"id": key, "efforts": value} for key, value in models.items()],
         "efforts": levels or _ordered(level for values in models.values() for level in values),
-        "auth": auth, "canRun": not reason, "reason": reason,
+        "auth": auth, "canRun": not reason, "reason": reason, "unresponsive": unresponsive,
     }
 
 

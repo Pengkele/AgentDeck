@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -312,6 +313,22 @@ async def _serve(root: Path, run):
         pair("")
 
 
+def _startup_loop():
+    # Windows creates the asyncio wake-up pipe with a TCP loopback accept.
+    # If that handshake stalls, _serve's startup timeout cannot run yet.
+    # This process has no service threads or CLI jobs at this point. Restore
+    # the socket defaults before starting any application work.
+    previous = socket.getdefaulttimeout()
+    try:
+        socket.setdefaulttimeout(8 if previous is None else min(8, previous))
+        try:
+            return asyncio.new_event_loop()
+        except TimeoutError:
+            return asyncio.new_event_loop()
+    finally:
+        socket.setdefaulttimeout(previous)
+
+
 def _worker(root: Path):
     with _lock(root / "worker.lock", wait=True):
         if (root / "disabled").exists():
@@ -320,7 +337,8 @@ def _worker(root: Path):
         # Do not leak the frozen application's DLL search path to harnesses.
         import ctypes
         ctypes.windll.kernel32.SetDllDirectoryW(None)
-        asyncio.run(_serve(root, run))
+        with asyncio.Runner(loop_factory=_startup_loop) as runner:
+            runner.run(_serve(root, run))
 
 
 def _uninstall(root: Path):
@@ -360,7 +378,8 @@ def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         # Packaging smoke test. No network, GUI, registry or persistent state.
         try:
-            return asyncio.run(_self_test())
+            with asyncio.Runner(loop_factory=_startup_loop) as runner:
+                return runner.run(_self_test())
         except Exception:
             return 1
     if not getattr(sys, "frozen", False) or sys.platform != "win32":

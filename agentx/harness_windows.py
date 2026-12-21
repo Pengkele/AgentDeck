@@ -46,6 +46,13 @@ _kernel.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
 _kernel.AssignProcessToJobObject.restype = wt.BOOL
 _kernel.CloseHandle.argtypes = [wt.HANDLE]
 _kernel.CloseHandle.restype = wt.BOOL
+_kernel.GetNamedPipeClientProcessId.argtypes = [wt.HANDLE, ctypes.POINTER(wt.ULONG)]
+_kernel.GetNamedPipeClientProcessId.restype = wt.BOOL
+
+
+def client_pid(handle):
+    pid = wt.ULONG()
+    return pid.value if _kernel.GetNamedPipeClientProcessId(handle, ctypes.byref(pid)) else None
 
 
 class Job:

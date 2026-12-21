@@ -6,6 +6,8 @@ import re
 import sqlite3
 import unicodedata
 
+from . import handoff
+
 
 def roster(config):
     """Use the round's frozen seats for both execution and the phone."""
@@ -71,7 +73,9 @@ def begin(db, row, activity):
         INSERT INTO ax_team_progress(taskId,round,role,number,state,step,updatedAt)
         VALUES (?,?,?,?,'working',?,?)
         ON CONFLICT(taskId,round,role,number) DO UPDATE SET state='working',step=excluded.step,
-            updatedAt=excluded.updatedAt,detail='',passedChecks=NULL,totalChecks=NULL
+            updatedAt=excluded.updatedAt,detail='',
+            passedChecks=CASE WHEN excluded.step='verify' THEN passedChecks END,
+            totalChecks=CASE WHEN excluded.step='verify' THEN totalChecks END
     """, [(row["id"], row["round"], activity["role"], activity["number"],
            activity["step"], activity["startedAt"])])
     if activity["step"] == "draft":
@@ -121,6 +125,18 @@ def finish(db, row, activity, answer, now, duration_ms, *, cancelled=False):
         passed = total = None
     else:
         state, detail, passed, total = _outcome(activity["step"], answer)
+        # One verifier may cover several distinct sets of responsibilities.
+        # Keep every result in this pass until queue_checks invalidates it.
+        if activity["step"] == "verify":
+            previous = db.execute("""
+                SELECT passedChecks,totalChecks FROM ax_team_progress
+                WHERE taskId=? AND round=? AND role=? AND number=?
+            """, (row["id"], row["round"], activity["role"], activity["number"])).fetchone()
+            if previous and previous[1]:
+                passed += previous[0]
+                total += previous[1]
+                state = "done" if passed == total else "failed"
+                detail = f"多项职责共通过 {passed} 项，未通过 {total - passed} 项"
     # Calls and time refer to finished model responses, independent of token reporting.
     _write(db, """
         UPDATE ax_team_progress
@@ -154,6 +170,7 @@ def _assignment(text):
 
 
 def snapshot(db, row, activity, usage):
+    rotation = handoff.Rotation(db, row)
     seats = roster(json.loads(row["config"]))
     tasks = json.loads(row["proposal"]).get("workers", [])
     tokens = {(u["role"], u["number"], u["harness"], u["model"]): u["tokens"] for u in usage}
@@ -163,6 +180,7 @@ def snapshot(db, row, activity, usage):
     members = []
     for role, group in seats.items():
         for number, binding in enumerate(group, 1):
+            assigned = number
             record = history.get((role, number))
             state, step, detail = "unknown", "", "暂无本轮记录"
             member = dict(role=role, number=number, title=binding.get("title", ""),
@@ -178,7 +196,27 @@ def snapshot(db, row, activity, usage):
                     and (activity["role"], activity["number"]) == (role, number)):
                 state, step = "working", activity["step"]
                 detail = _WORK[step]
+                assigned = activity.get("assignedNumber", number)
+                if assigned != number:
+                    cause = rotation.unavailable.get((role, assigned))
+                    detail = (f"{rotation.name(role, assigned)}{handoff.REASONS.get(cause, '暂不可用')}，"
+                              f"接替其分工 · {detail}")
                 member.update(startedAt=activity["startedAt"], updatedAt=activity["startedAt"])
+            elif (role, number) in rotation.unavailable:
+                cause = handoff.REASONS[rotation.unavailable[role, number]]
+                interrupted, interrupted_step = rotation.interrupted[role, number]
+                replacement = rotation.coverage.get((role, interrupted, interrupted_step))
+                pending = (activity and activity["role"] == role and
+                           activity.get("assignedNumber") == interrupted)
+                if pending:
+                    replacement = activity["number"]
+                if replacement is not None and replacement != number:
+                    state = "skipped"
+                    detail = f"{cause}，由{rotation.name(role, replacement)}接替"
+                else:
+                    state, detail = "failed", f"{cause}，本轮暂停"
+                step = interrupted_step
+                assigned = interrupted
             elif state == "working":
                 # Stale markers after process loss or during cancellation.
                 state, detail = {
@@ -189,8 +227,17 @@ def snapshot(db, row, activity, usage):
                 state, detail = "skipped", "本轮未执行后续工作"
             if state == "queued" and row["phase"] == "awaiting_plan" and role in ("executor", "acceptor"):
                 detail = "等待用户批准"
-            if role == "executor" and number <= len(tasks):
-                assignment = _assignment(tasks[number - 1])
+            covered = [n for (r, n, s), actor in rotation.coverage.items()
+                       if r == role and actor == number and s == step]
+            if covered and state in {"done", "failed", "blocked"} and (role, number) not in rotation.unavailable:
+                whom = "、".join(rotation.name(role, n) for n in covered[:2])
+                if len(covered) > 2:
+                    whom += f"等 {len(covered)} 人"
+                detail = f"接替{whom} · {detail}"
+            if role == "executor" and assigned <= len(tasks):
+                assignment = _assignment(tasks[assigned - 1])
+                if covered and state != "working" and assigned == number:
+                    assignment = "原分工 " + assignment
                 detail = f"{detail} · {assignment}" if detail else assignment
             token_key = (role, number, binding["harness"], binding["model"])
             if token_key in tokens:

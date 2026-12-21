@@ -6,6 +6,7 @@ contact the private relay. No existing pairing, project, CLI or task is used.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import hashlib
@@ -24,6 +25,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from agentx import discovery, network, relay, remote, service
+from agentx.availability import Unavailable
 
 
 def recover(code, token, fingerprint):
@@ -39,11 +41,18 @@ def recover(code, token, fingerprint):
     return payload[9:].decode("ascii"), relay._Codec(device, seed)
 
 
-async def run_check(root: Path):
+async def run_check(root: Path, *, direct=False, handoff=False):
     events, resume, requests = [], asyncio.Event(), []
+    attempts = []
 
     async def simulated_cli(*, prompt, **_):
         step = prompt.splitlines()[0].split()[-1]
+        if step == "execute":
+            data = json.loads(prompt.splitlines()[-1])
+            duty = data["number"]
+            attempts.append((duty, data.get("handoff", {}).get("acting", duty)))
+            if handoff and len(attempts) == 1:
+                raise Unavailable("quota")
         if step == "execute" and not resume.is_set():
             await asyncio.wait_for(resume.wait(), timeout=100)
         replies = {
@@ -93,6 +102,19 @@ async def run_check(root: Path):
             timeout=aiohttp.ClientTimeout(total=20)
         ) as client:
 
+            async def mobile(path, data):
+                if not direct:
+                    return await relay._post(client, access, path, data)
+                # No explicit proxy, cookies, redirection or environment proxy.
+                # The OS and the network can still provide a VPN or transparent routing.
+                assert path in {"send", "result"}
+                async with client.post(
+                    f"https://{relay._SITE_HOST}/v1/{path}", json=data, proxy=None,
+                    headers={"OAI-Sites-Authorization": "Bearer " + access}, allow_redirects=False,
+                ) as response:
+                    assert response.status == 200
+                    return await response.json()
+
             async def call(method, endpoint, body=None):
                 start = time.monotonic()
                 ident = str(uuid4())
@@ -101,12 +123,12 @@ async def run_check(root: Path):
                                expires=int(time.time()) + 45)
                 box = codec.seal("request", ident, json.dumps(payload).encode())
                 key = {"route": codec.route, "id": ident}
-                ack = await relay._post(client, access, "send", {**key, "box": box})
+                ack = await mobile("send", {**key, "box": box})
                 assert ack == {"ok": True}
                 async with asyncio.timeout(35):
                     while True:
                         await asyncio.sleep(0.85)
-                        result = await relay._post(client, access, "result", key)
+                        result = await mobile("result", key)
                         if result:
                             reply = json.loads(codec.open("response", ident, result["box"]))
                             assert reply["status"] == 200
@@ -132,12 +154,17 @@ async def run_check(root: Path):
             active = (await call("GET", "state"))["tasks"][0]["activity"]
             live = await call("GET", base + "team")
             worker, = [m for m in live["members"] if m["state"] == "working"]
-            assert worker["role"] == "executor" and worker["number"] == 1 and "first" in worker["detail"]
-            assert active["nickname"] == worker["nickname"] == names["executor", 1]
+            actor = 2 if handoff else 1
+            assert worker["role"] == "executor" and worker["number"] == actor and "first" in worker["detail"]
+            assert active["nickname"] == worker["nickname"] == names["executor", actor]
+            if handoff:
+                assert active["assignedNumber"] == 1 and names["executor", 1] in worker["detail"]
             resume.set()
             await asyncio.sleep(0.5)
             task = (await call("GET", "state"))["tasks"][0]
             assert task["phase"] == "awaiting_result" and task["tokens"] == 52 * 8
+            if handoff:
+                assert attempts == [(1, 1), (1, 2), (2, 2)] and "同岗位接替" in task["report"]
             assert all(t["nickname"] == names[t["role"], t["number"]] for t in task["tokenBreakdown"])
             await call("POST", base + "decision", dict(action="accept", revision=task["revision"]))
             final = await call("GET", base + "team")
@@ -155,6 +182,10 @@ async def run_check(root: Path):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mobile-direct", action="store_true", help="Omit application proxies on the phone side only")
+    parser.add_argument("--handoff", action="store_true", help="Simulate a provider quota failure after approval")
+    options = parser.parse_args()
     if not __debug__:
         raise SystemExit("Validation requires Python assertions")
     access = remote.provisioned_access()
@@ -164,7 +195,7 @@ def main():
     memory = {remote.SITE_CREDENTIAL: access.encode()}
     vault = SimpleNamespace(read=memory.get, write=memory.__setitem__, delete=lambda k: memory.pop(k, None))
     with patch.object(remote, "vault", vault), tempfile.TemporaryDirectory() as folder:
-        asyncio.run(run_check(Path(folder)))
+        asyncio.run(run_check(Path(folder), direct=options.mobile_direct, handoff=options.handoff))
 
 
 if __name__ == "__main__":

@@ -213,3 +213,35 @@ def test_pairing_matrix_margin_and_payload():
     assert all(len(row) == len(image) for row in image)
     assert any(any(row) for row in image)
     assert all(not any(row) for row in image[:4] + image[-4:])
+
+
+@pytest.mark.parametrize("failures", [0, 1, 2])
+def test_wake_pipe_timeout_is_bounded_before_listener_start(monkeypatch, failures):
+    initial = win.socket.getdefaulttimeout()
+    timeouts = []
+
+    def create():
+        timeouts.append(win.socket.getdefaulttimeout())
+        if len(timeouts) <= failures:
+            raise TimeoutError
+        return "new-loop"
+
+    monkeypatch.setattr(win.asyncio, "new_event_loop", create)
+    if failures < 2:
+        assert win._startup_loop() == "new-loop"
+    else:
+        with pytest.raises(TimeoutError):
+            win._startup_loop()
+    assert timeouts == [8] * min(2, failures + 1)
+    assert win.socket.getdefaulttimeout() == initial
+
+
+def test_worker_loop_restores_socket_defaults_before_any_jobs():
+    initial = win.socket.getdefaulttimeout()
+
+    async def check():
+        assert win.socket.getdefaulttimeout() == initial
+        await asyncio.sleep(0)
+
+    with asyncio.Runner(loop_factory=win._startup_loop) as runner:
+        runner.run(check())
