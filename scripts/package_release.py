@@ -14,17 +14,27 @@ ROOT = Path(__file__).resolve().parents[1]
 IOS_ID = "com.pengkele.agentdeck.native"
 
 
+def _device_plist(data: bytes) -> dict:
+    """Reject simulator-only endpoints even if a CI override leaked into Release."""
+    info = plistlib.loads(data)
+    exceptions = info.get("NSAppTransportSecurity", {}).get("NSExceptionDomains", {})
+    if ("AgentXTLSFixture" in info or "AgentXStreamFixture" in info
+            or "127.0.0.1" in exceptions):
+        raise ValueError("Simulator settings in device package")
+    return info
+
+
 def verify_ipa(path: Path, *, widgets: bool) -> tuple[str, str]:
     with ZipFile(path) as ipa:
         if ipa.testzip() is not None:
             raise ValueError("Corrupt IPA")
         base = "Payload/AgentX.app/"
         names = set(ipa.namelist())
-        info = plistlib.loads(ipa.read(base + "Info.plist"))
+        info = _device_plist(ipa.read(base + "Info.plist"))
         pair = info["CFBundleShortVersionString"], info["CFBundleVersion"]
         if (info["CFBundleIdentifier"] != IOS_ID or info["DTPlatformName"] != "iphoneos"
                 or info["UIDeviceFamily"] != [1]
-                or info["CFBundleExecutable"] != "AgentX" or "AgentXTLSFixture" in info
+                or info["CFBundleExecutable"] != "AgentX"
                 or not re.fullmatch(r"\d+\.\d+\.\d+", pair[0]) or int(pair[1]) < 10
                 or base + "Assets.car" not in names or not ipa.getinfo(base + "AgentX").file_size):
             raise ValueError("Unexpected iPhone build")
@@ -32,7 +42,7 @@ def verify_ipa(path: Path, *, widgets: bool) -> tuple[str, str]:
         if len(extensions) != int(widgets):
             raise ValueError("Unexpected app extensions")
         if widgets:
-            ext = plistlib.loads(ipa.read(extensions[0]))
+            ext = _device_plist(ipa.read(extensions[0]))
             if (ext["CFBundleIdentifier"] != IOS_ID + ".Dashboard" or ext["UIDeviceFamily"] != [1] or
                     (ext["CFBundleShortVersionString"], ext["CFBundleVersion"]) != pair):
                 raise ValueError("Incompatible Widget extension")
