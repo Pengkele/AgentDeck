@@ -26,7 +26,8 @@ unzip -q "$testdir/Widgets.ipa" -d "$testdir/verify"
 app="$testdir/verify/Payload/AgentX.app"
 for bundle in "$app/PlugIns/AgentXWidget.appex" "$app"; do
   codesign --verify --strict "$bundle"
-  codesign -d --entitlements - "$bundle" > "$testdir/reported.plist"
+  # Current codesign displays a human-readable summary without --xml.
+  codesign -d --entitlements - --xml "$bundle" | plutil -convert xml1 -o - - > "$testdir/reported.plist"
   python3 - "$testdir/reported.plist" <<'PY'
 from pathlib import Path
 import plistlib, sys

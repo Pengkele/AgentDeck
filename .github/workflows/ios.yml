@@ -44,14 +44,14 @@ jobs:
           path: dist/ios/
           if-no-files-found: error
           compression-level: 0
+      - name: Verify synthetic local packages with Apple codesign
+        if: github.event_name == 'workflow_dispatch' && inputs.stream_fixture != ''
+        run: bash scripts/ios-check-local.sh
       - name: Run XCTest and capture the interface
         timeout-minutes: 15
         env:
           AGENTX_STREAM_FIXTURE: ${{ inputs.stream_fixture }}
         run: bash scripts/ios-test.sh
-      - name: Verify synthetic local packages with Apple codesign
-        if: github.event_name == 'workflow_dispatch' && inputs.stream_fixture != ''
-        run: bash scripts/ios-check-local.sh
       - uses: actions/upload-artifact@v6
         if: always()
         with:
