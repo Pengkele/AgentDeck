@@ -2,7 +2,7 @@
 
 ## 第一次连接
 
-1. 在已经登录 Codex、Claude Code 或 agy 的 Windows 账户里双击发行版的 `AgentX-Windows-2.1.3.exe`。使用普通用户权限即可。若 Windows 防火墙询问，按需允许可信专用网络。
+1. 在已经登录 Codex、Claude Code 或 agy 的 Windows 账户里双击发行版的 `AgentX-Windows-2.1.4.exe`。使用普通用户权限即可。若 Windows 防火墙询问，按需允许可信专用网络。
 2. 在 iPhone 的 AgentX 中添加电脑并扫描二维码。请把二维码当作一次性口令，避免截屏或转发。配对完成后窗口自动关闭，手动关掉窗口也不会停止服务。
 3. 之后从 iPhone 选择项目和角色。已配对且远程已开启时，再次双击同一发行版默认显示外网恢复码。更换手机时选择「新手机配对」。每台电脑只接受一台所有者手机，新手机扫码配对成功时，旧手机的令牌随即失效。
 
@@ -14,13 +14,13 @@
 
 服务监听 TCP 47261，应用只连接 HTTPS。首次扫码会记录本机可用的私网地址。主机每 15 秒复查网卡，iPhone 在前台约每 8 秒同步，发现新地址会更新本机记录。旧地址不可用时，手机还会尝试在局域网用 Bonjour 重新发现同一台电脑。无线网络隔离、组网权限或防火墙可能阻止访问。
 
-备用加密中继由配对手机在直连时开启。Windows 根据本次配对的选择自动恢复到第三方 [ppng.io](https://ppng.io/) 的出站 HTTPS 连接，不要求在电脑上另配接入码。日志里的 stream waiting 表示正在等待请求，online 表示近期返回过加密响应，offline 表示连接遇到错误，disabled 表示未开启。请以手机独立验证为准。换手机配对需重新启用。详见[网络条件与隐私](relay.md)。
+备用加密中继可由配对手机在直连时开启。如果电脑已预先为该配对启用，手机可按[外网升级说明](relay.md#已配对手机在外升级)直接用流量接入。Windows 根据本次配对的选择自动恢复到第三方 [ppng.io](https://ppng.io/) 的出站 HTTPS 连接，不要求在电脑上另配接入码。日志里的 stream waiting 表示正在等待请求，online 表示近期返回过加密响应，offline 表示连接遇到错误，disabled 表示未开启。2.1.4 会忽略早期请求迟到的状态更新，避免把较新的成功记录改成离线。请以手机独立验证为准。换手机配对需重新启用。详见[网络条件与隐私](relay.md)。
 
 预置[专用中继](relay.md)且已配对的 Windows 账户在登录后会自动轮询私有站点。重连等待为 1、2、4、8 秒，上限 8 秒，网络请求本身的等待时间另计。%LOCALAPPDATA%\AgentX\watch.log 在中继状态变更时记录 connecting、online、offline 或 disabled。在线表示电脑连到了站点，手机端需要单独测试。已在使用公司 VPN 的手机无需再安装另一款 VPN。若希望使用专用组网，可按 [Tailscale 的快速入门](https://tailscale.com/docs/how-to/quickstart) 将 [Windows](https://tailscale.com/docs/install/windows) 和 [iPhone](https://tailscale.com/docs/install/ios) 加入同一私人网络。AgentX 可以识别 [Tailscale 的 IPv4 地址](https://tailscale.com/docs/concepts/tailscale-ip-addresses)。两台设备都接入组网后，先在局域网同步一次，再切换到蜂窝网络验证。不要把本服务直接暴露给公网。
 
 ## 升级和回退
 
-等任务空闲后，在手机「设备」中检查并安装 Windows 2.1.3。iPhone 也要用 2.1.3 IPA 覆盖安装，才可启用备用加密中继。原有专用中继和直连保持兼容。Windows 安装包包含长期自签名和时间戳。自签名不会自动得到系统信任，首次手动安装请先核对[发行文件与签名](updates.md)。
+等任务空闲后，在手机「设备」中检查并安装 Windows 2.1.4。可用 2.1.4 IPA 覆盖安装 iPhone 应用。备用中继从双端 2.1.3 起可用，原手机自动导入本地预配置需要 2.1.4 Auto 版。原有专用中继和直连保持兼容。Windows 安装包包含长期自签名和时间戳。自签名不会自动得到系统信任，首次手动安装请先核对[发行文件与签名](updates.md)。
 
 服务与 iOS 分别发布。Windows 安装包名称、文件属性和手机读到的服务版本取自 `agentx.__version__`，协议版本由 `agentx.PROTOCOL` 单独管理。Windows 更新复用现有设备身份、配对和任务数据。旧的 AgentDeck 1.x 不能直接当作 AgentX 数据目录使用。
 
@@ -31,13 +31,13 @@
 以下维护命令只在确需人工回退或卸载时使用。在包含下载版 EXE 的目录打开 PowerShell，按实际文件名调整。回退只切换服务程序，不还原数据库快照，也不会撤销项目里的代码修改。
 
 ```powershell
-Start-Process -FilePath .\AgentX-Windows-2.1.3.exe -ArgumentList "--rollback" -WindowStyle Hidden -Wait
+Start-Process -FilePath .\AgentX-Windows-2.1.4.exe -ArgumentList "--rollback" -WindowStyle Hidden -Wait
 ```
 
 卸载前请先等正在执行的任务结束。下面的命令撤销登录启动项、请求服务退出并移除已安装的程序副本。若文件仍被占用，待进程结束后可再次执行。卸载会保留数据目录和看护日志。转让设备前，请先取消手机配对并按需清理保留的数据。
 
 ```powershell
-Start-Process -FilePath .\AgentX-Windows-2.1.3.exe -ArgumentList "--uninstall" -WindowStyle Hidden -Wait
+Start-Process -FilePath .\AgentX-Windows-2.1.4.exe -ArgumentList "--uninstall" -WindowStyle Hidden -Wait
 ```
 
 ## 本机布局

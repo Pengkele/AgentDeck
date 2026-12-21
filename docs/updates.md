@@ -21,6 +21,18 @@
 3. 检查版本、测试结果和最终文件，创建对应的 GitHub Release，例如 `v2.0.1`。将 `dist/AgentX-Windows-2.0.1.exe` 和 `dist/agentx-windows.json` 作为同一版本的附件上传，确认附件齐全后再标为最新正式版。使用 [GitHub 的最新附件地址](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)，仅上传源码、仅推送标签或仅有 CI 产物均不足以提供更新。
 4. 先在测试设备从上一版检查并升级，确认重连、已有配对、项目配置与待审核任务。在测试环境验证回退。手机 IPA 仍由 Sideloadly 单独升级。
 
+## 生成本机预配置版
+
+此步骤可选，仅供已有配对且已同意使用 [ppng.io 备用中继](relay.md)的 Windows 账户。通用版不含配对数据。在原电脑上准备完整的已签名发行目录和 [rcodesign 0.29.0](https://github.com/indygreg/apple-platform-rs/releases/tag/apple-codesign/0.29.0) Windows x64 可执行文件。下例假定工具位于下载目录，源码与发行版本相同。
+
+~~~powershell
+.venv\Scripts\python.exe -m scripts.prepare_phone dist/release-v2.1.4 --rcodesign "$HOME\Downloads\rcodesign.exe"
+~~~
+
+脚本核验发行清单、安装包、工具摘要和当前配对的选择，生成两份带 Auto 的本地副本到下载目录。它不会上传文件，不会覆盖已有副本。仅安装一款，保留原 Apple 签名团队及实际 Bundle ID。小组件副本重新附加临时签名，保留扩展和 App Group 声明，仍需 Sideloadly 完成设备签名。
+
+本地副本只增加供原手机核验的一次授权记录，不包含手机令牌、设备 ID、证书私钥或站点接入码。首次导入须在生成后 30 天内完成。发布清单只适用于未改动的通用版，不能将本机副本放进发行目录或公开分享。详见[已配对手机在外升级](relay.md#已配对手机在外升级)。
+
 ## 签名及下载校验
 
 从 v2.0.1 起，Windows 安装程序使用当前维护者账户证书库中的 AgentX Release 专用证书，私钥不可导出。证书有效期至 2056 年 12 月 21 日。脚本通过 Windows SDK 的 SignTool 加入 SHA-256 Authenticode 签名和 DigiCert RFC 3161 时间戳，然后签发更新清单。自签证书没有公共 CA 信任，Windows 可能提示未知发布者。不要为了消除提示而信任新的根证书。时间戳证明签署时间，不代表发布者经 DigiCert 认证。
