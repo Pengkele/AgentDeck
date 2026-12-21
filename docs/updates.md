@@ -6,7 +6,7 @@
 
 ## 维护者发布流程
 
-本仓库使用一台 Windows 维护机保管签名身份。CI 中的 Windows 产物用于验证构建，不能直接代替已经签名的发行文件。若需要同时制作本地安装合集，把通过测试的 iOS 工件解压到 `dist/ios`，在下方签名步骤之后运行 `python -m scripts.package_release`，它会复核签名、两个 IPA 的摘要、版本、设备类型和应用标识。
+本仓库使用一台 Windows 维护机保管签名身份。CI 中的 Windows 产物用于验证构建，不能直接代替已经签名的发行文件。把通过测试的 iOS 工件解压到 `dist/ios`。完整发行版沿用 Windows 服务版本，IPA 按自身版本命名。
 
 1. 在 `agentx/__init__.py` 提升 `__version__`，例如 `2.0.1`。三段数字各在 0 到 65535 之间，不加前导零。每版只使用一份确定的二进制包。兼容现有手机、保存的数据和回退版本时保持协议号不变。
 2. 在已配置构建环境的 Windows x64 电脑，从仓库根目录运行以下命令。若使用 Windows Authenticode，请在生成更新清单前完成程序签名。
@@ -14,11 +14,24 @@
    ```powershell
    .venv\Scripts\python.exe -m pytest
    .\scripts\Build-Windows.ps1
-   .venv\Scripts\python.exe -m scripts.sign_release sign
+   .\scripts\Sign-Windows.ps1
+   .venv\Scripts\python.exe -m scripts.release_assets
    ```
 
 3. 检查版本、测试结果和最终文件，创建对应的 GitHub Release，例如 `v2.0.1`。将 `dist/AgentX-Windows-2.0.1.exe` 和 `dist/agentx-windows.json` 作为同一版本的附件上传，确认附件齐全后再标为最新正式版。使用 [GitHub 的最新附件地址](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)，仅上传源码、仅推送标签或仅有 CI 产物均不足以提供更新。
 4. 先在测试设备从上一版检查并升级，确认重连、已有配对、项目配置与待审核任务。在测试环境验证回退。手机 IPA 仍由 Sideloadly 单独升级。
+
+## 签名及下载校验
+
+从 v2.0.1 起，Windows 安装程序使用当前维护者账户证书库中的 AgentX Release 专用证书，私钥不可导出。证书有效期至 2056 年 12 月 21 日。脚本通过 Windows SDK 的 SignTool 加入 SHA-256 Authenticode 签名和 DigiCert RFC 3161 时间戳，然后签发更新清单。自签证书没有公共 CA 信任，Windows 可能提示未知发布者。不要为了消除提示而信任新的根证书。时间戳证明签署时间，不代表发布者经 DigiCert 认证。
+
+正式发布请上传 `dist/release-v版本号` 内的全部附件。下载校验文件 `SHA256SUMS` 和 `SHA256SUMS.sig` 后，可在已核实来源的仓库根目录运行以下命令。校验使用源码中固定的发行公钥，可验证同一文件夹内任意一个或多个安装包。命令不安装软件。
+
+```powershell
+.venv\Scripts\python.exe -m scripts.release_assets --verify "$HOME\Downloads"
+```
+
+校验清单的签名覆盖两个 IPA 的发布文件，但不代替 Apple 设备签名。iPhone 重签后文件摘要会变化，校验应在重签之前完成。
 
 ## 签名身份和信任边界
 

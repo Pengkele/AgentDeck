@@ -2,7 +2,7 @@
 
 ## 第一次连接
 
-1. 在已经登录 Codex、Claude Code 或 agy 的 Windows 账户里双击发行版的 `AgentX-Windows-2.0.0.exe`。使用普通用户权限即可。若 Windows 防火墙询问，按需允许可信专用网络。
+1. 在已经登录 Codex、Claude Code 或 agy 的 Windows 账户里双击发行版的 `AgentX-Windows-2.0.1.exe`。使用普通用户权限即可。若 Windows 防火墙询问，按需允许可信专用网络。
 2. 在 iPhone 的 AgentX 中添加电脑并扫描二维码。请把二维码当作一次性口令，避免截屏或转发。配对完成后窗口自动关闭，手动关掉窗口也不会停止服务。
 3. 之后从 iPhone 选择项目和角色。更换手机时，重新双击同一发行版即可。每台电脑只接受一台所有者手机，新手机扫码配对成功时，旧手机的令牌随即失效。
 
@@ -18,6 +18,8 @@
 
 ## 升级和回退
 
+从 2.0.0 升级时，直接在手机的「设备」中打开对应电脑，检查并安装 2.0.1。手机已安装 iOS 2.0.0 构建 14 时无需重装。Windows 2.0.1 的 EXE 已加入长期自签名和时间戳。自签名不会自动得到系统信任，首次手动安装请先核对[发行文件与签名](updates.md)。
+
 服务与 iOS 分别发布。Windows 安装包名称、文件属性和手机读到的服务版本取自 `agentx.__version__`，协议版本由 `agentx.PROTOCOL` 单独管理。Windows 更新复用现有设备身份、配对和任务数据。旧的 AgentDeck 1.x 不能直接当作 AgentX 数据目录使用。
 
 在线升级依赖发布者提供与当前协议兼容的已签名清单和匹配的 Windows 安装包。服务校验版本、平台、大小、发布签名和包摘要，再启动升级。手动升级时从可信来源取得更高版本，核对发布文件并双击运行。请勿以同一版本号重新发布不同内容。
@@ -27,13 +29,13 @@
 以下维护命令只在确需人工回退或卸载时使用。在包含下载版 EXE 的目录打开 PowerShell，按实际文件名调整。回退只切换服务程序，不还原数据库快照，也不会撤销项目里的代码修改。
 
 ```powershell
-Start-Process -FilePath .\AgentX-Windows-2.0.0.exe -ArgumentList "--rollback" -WindowStyle Hidden -Wait
+Start-Process -FilePath .\AgentX-Windows-2.0.1.exe -ArgumentList "--rollback" -WindowStyle Hidden -Wait
 ```
 
 卸载前请先等正在执行的任务结束。下面的命令撤销登录启动项、请求服务退出并移除已安装的程序副本。若文件仍被占用，待进程结束后可再次执行。卸载会保留数据目录和看护日志。转让设备前，请先取消手机配对并按需清理保留的数据。
 
 ```powershell
-Start-Process -FilePath .\AgentX-Windows-2.0.0.exe -ArgumentList "--uninstall" -WindowStyle Hidden -Wait
+Start-Process -FilePath .\AgentX-Windows-2.0.1.exe -ArgumentList "--uninstall" -WindowStyle Hidden -Wait
 ```
 
 ## 本机布局

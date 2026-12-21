@@ -10,7 +10,9 @@ AgentDeck 2.0 的任务在你自己的 Windows 电脑上运行。负责人和监
 
 ## 第一次使用
 
-1. 在已经登录 Codex、Claude Code 或 Antigravity CLI 的电脑上，以普通用户身份双击 `AgentX-Windows-2.0.0.exe`。它会自动安装、注册当前用户登录启动项并打开一次性二维码。Windows 若弹出防火墙提示，只给可信网络授权。
+[下载 AgentX 2.0.1 安装合集](https://github.com/Pengkele/AgentDeck/releases/download/v2.0.1/AgentX-2.0.1.zip) · [查看最新正式版](https://github.com/Pengkele/AgentDeck/releases/latest)
+
+1. 在已经登录 Codex、Claude Code 或 Antigravity CLI 的电脑上，以普通用户身份双击 `AgentX-Windows-2.0.1.exe`。它会自动安装、注册当前用户登录启动项并打开一次性二维码。Windows 若弹出防火墙提示，只给可信网络授权。
 2. 用 Sideloadly 重签安装 iPhone 包。常规版用 `AgentX-2.0.0-Sideloadly.ipa`。需要桌面和锁屏组件、且签名支持扩展和 App Group 时选 `AgentX-2.0.0-Widgets.ipa`。iOS 最低版本为 17。覆盖 1.7 请保留原签名团队和实际 Bundle ID。旧云端任务不会导入。
 3. 在同一可信网络中用 AgentX 扫码。配对码十分钟失效，重新双击同版本安装包可以再生成一个。每台电脑只接受一位手机持有者。手机可以添加多台电脑。
 4. 打开「项目」，选一个已识别的目录，保存团队与时限，提交目标。首次建议选有版本控制的小项目。若不希望模型主动消耗额度，请保持「自主调研」关闭。

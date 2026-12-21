@@ -15,6 +15,12 @@
 
 从 AgentDeck 1.7 覆盖时保留原主应用标识 `com.pengkele.agentdeck.native` 和扩展标识 `com.pengkele.agentdeck.native.Dashboard`。AgentX 2 使用新的本机服务、认证和数据格式，不导入旧版云端任务与凭据。首次升级需要重新配对。后续 2.x 更新使用相同签名身份时沿用 AgentX 的本机凭据。项目配置和任务由 Windows 服务持久保存。
 
+### 尽量延长安装有效期
+
+Windows 服务和 iPhone 安装包独立发版。2.0.1 发行版沿用 iOS 2.0.0 构建 14，已安装该构建的用户仅需更新电脑端。公开下载的 IPA 需要你自己的 Apple 签名。[Apple 免费个人团队的描述文件](https://developer.apple.com/help/account/basics/about-your-developer-account)有效期为 7 天。[Sideloadly 的说明](https://sideloadly.io/faq)指出，使用付费开发者账号签名最长可达一年。实际时长以描述文件为准。
+
+使用免费账号时，在 Sideloadly 安装时勾选自动刷新，保留其后台程序运行。允许电脑通过已设置的 Wi-Fi 同步或 USB 定期发现手机。覆盖更新使用相同 Apple 账号和实际 Bundle ID，并保持自动刷新开启。AgentX 本身不读取或保存 Apple 账号。
+
 ## 看板与通知
 
 组件通过 [App Group](https://developer.apple.com/documentation/xcode/configuring-app-groups) 读取当前电脑的名称、同步时间、任务计数及用量摘要。配对令牌、项目路径和任务正文留在应用中。点击计数或用量可打开对应页面。中号组件优先展示每种工具剩余最少的配额窗口，详细窗口和全部费用在应用的“用量”页。

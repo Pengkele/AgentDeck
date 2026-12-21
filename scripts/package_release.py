@@ -62,8 +62,9 @@ def bundle(directory: Path):
     mobile, build = versions.pop()
     pc = payload["version"]
     print(f"Windows {pc}, iOS {mobile} ({build})")
-    suffix = pc if mobile == pc else f"Windows-{pc}-iOS-{mobile}"
-    archive = directory / f"AgentX-{suffix}.zip"
+    # The GitHub Release tag follows the Windows updater. The IPA filenames
+    # retain their own version even if only the desktop release has changed.
+    archive = directory / f"AgentX-{pc}.zip"
     with ZipFile(archive, "w") as target:
         target.write(host, host.name, ZIP_STORED)
         target.write(manifest, manifest.name)
@@ -80,6 +81,7 @@ def bundle(directory: Path):
             raise ValueError("Bundle verification failed")
     print(archive)
     print(hashlib.sha256(archive.read_bytes()).hexdigest())
+    return archive, host, manifest, *installers
 
 
 if __name__ == "__main__":
