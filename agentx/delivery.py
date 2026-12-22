@@ -135,6 +135,7 @@ class Delivery:
         self.area.mkdir()
         await command(self.area, "init", "--quiet", "--initial-branch=dev",
                       f"--separate-git-dir={self.meta}", str(self.tree))
+        await self.host.check_route(self.tree)
         for attempt in range(3):
             try:
                 await self.git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
@@ -228,7 +229,7 @@ class Delivery:
             message = (f"{s['title']}\n\n本任务累计改动 {s['files']} 个文件，"
                        f"新增 {s['additions']} 行，删除 {s['deletions']} 行。\n"
                        f"本轮 {s['checks']} 条验收标准均通过。\n\nAgentX-Task: {self.key}\n")
-            sha = await self.git("-c", "user.name=AgentX", "-c", "user.email=agentx@users.noreply.github.com",
+            sha = await self.git("-c", "user.name=AgentX", "-c", "user.email=agentx@localhost.invalid",
                                  "commit-tree", s["tree"], "-p", head, data=message.encode())
             self.save(pending=_sha(sha))
         if head != s["pending"]:
@@ -251,6 +252,7 @@ class Delivery:
         await self._commit()
         if self.mode == "commit":
             return
+        await self.host.check_route(self.tree)
         if await self._remote("dev") != s["base"]:
             raise GitError("远端 dev 已更新，请按最新代码重新发起，未覆盖任何分支")
         remote = await self._remote(s["branch"])

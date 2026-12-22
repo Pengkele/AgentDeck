@@ -313,3 +313,30 @@ def test_secret_diagnostics_and_untrusted_title():
             delivery._check_name(name)
     for title in ["one\ntwo", "ghp_" + "z" * 30, "http://private", "@organization #20"]:
         assert delivery._title(title, ["app.py"]) == "更新 app.py"
+
+
+
+@pytest.mark.parametrize("kind", ["insteadOf", "pushInsteadOf"])
+async def test_stop_misdirected_git_routes(tmp_path, kind):
+    git(tmp_path, "init", "-b", "dev")
+    host = git_host.GitHub(REPO, tmp_path)
+    await host.check_route(tmp_path)
+    git(tmp_path, "config", f"url.https://mirror.invalid/.{kind}", "https://github.com/test-co/")
+    with pytest.raises(git_host.GitError, match="地址重写"):
+        await host.check_route(tmp_path)
+
+
+async def test_drop_push_acknowledgement(lab, monkeypatch):
+    real = delivery.command
+    pushes = []
+    async def flaky(cwd, *args, **kwargs):
+        result = await real(cwd, *args, **kwargs)
+        if args[0] == "push":
+            pushes.append(args[-1])
+            raise git_host.Transient("回执丢失")
+        return result
+    monkeypatch.setattr(delivery, "command", flaky)
+    item = await lab.execute()
+    assert item["phase"] == "awaiting_result" and len(pushes) == 1
+    assert item["delivery"]["pushed"] == item["delivery"]["commit"]
+    assert lab.steps.count("execute") == 1 and lab.requests.count("POST") == 1

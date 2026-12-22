@@ -1,15 +1,17 @@
-# AgentX 2.1.4 · iPhone 使用说明
+# AgentX 2.2.0 · iPhone 使用说明
+
+要使用 [Git 交付](git-delivery.md)，请更新两端并到「项目 → 团队与调研」为该仓库开启自动交付。操作只适用于新任务。
 
 适用于 iOS 17 及以上。Windows 负责运行智能体和保存项目，iPhone 用于配置团队、审批和验收。要使用备用加密中继，电脑和手机都需要 2.1.3 或更高版。点任务组织图可查看接替人、原分工和已上报用量。
 
 ## 下载、安装与覆盖升级
 
-从 [GitHub Releases](https://github.com/Pengkele/AgentDeck/releases) 下载一款 2.1.4 IPA（构建 34），或解压 `AgentX-2.1.4.zip` 后打开 `iPhone` 文件夹。两版使用同一个应用标识，选装其一。正式版可在重签前按[下载校验说明](updates.md)核对文件。
+开发包在 [GitHub Actions](https://github.com/Pengkele/AgentDeck/actions/workflows/ios.yml) 的 AgentX-iOS 附件中，已发布的版本见 [GitHub Releases](https://github.com/Pengkele/AgentDeck/releases)。如已下载合集，请解压后打开 `iPhone` 文件夹。两版使用同一个应用标识，选装其一。正式版可在重签前按[下载校验说明](updates.md)核对文件。
 
 | 文件 | 适用场景 |
 | --- | --- |
-| `AgentX-2.1.4-Sideloadly.ipa` | 常规侧载。包含应用内看板、语音、连接和通知，无需 App Group。没有主屏或锁屏小组件 |
-| `AgentX-2.1.4-Widgets.ipa` | 包含上述功能，另有主屏和锁屏小组件。需要能保留扩展并授权共享 App Group 的签名 |
+| `AgentX-2.2.0-Sideloadly.ipa` | 常规侧载。包含应用内看板、语音、连接和通知，无需 App Group。没有主屏或锁屏小组件 |
+| `AgentX-2.2.0-Widgets.ipa` | 包含上述功能，另有主屏和锁屏小组件。需要能保留扩展并授权共享 App Group 的签名 |
 
 1. 在 Windows 打开 [Sideloadly](https://sideloadly.io/)，用 USB 连接并选中 iPhone，拖入 IPA，用自己的 Apple 账户重签安装。按 iOS 提示完成开发者信任和开发者模式设置。
 2. **升级时保留原应用**，沿用上次的签名团队和 Sideloadly 实际使用的 Bundle ID，直接覆盖。更换标识、团队或先卸载可能丢失本机数据或钥匙串访问权。

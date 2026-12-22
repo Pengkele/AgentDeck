@@ -13,6 +13,7 @@ import subprocess
 import aiohttp
 
 from . import discovery
+from .relay import _proxy, _ProxyError
 
 
 class GitError(RuntimeError):
@@ -97,6 +98,10 @@ async def command(cwd, *args, data=None, remote=False, index=None, timeout=50):
     env = _environment()
     if index:
         env["GIT_INDEX_FILE"] = str(index)
+    if args[:2] == ("credential", "fill"):
+        if (Path(cwd) / ".git").exists():
+            raise GitError("凭据查询目录异常，请检查任务副本")
+        env["GIT_CEILING_DIRECTORIES"] = str(Path(cwd).parent)
     try:
         proc = await asyncio.create_subprocess_exec(
             _git(), "-c", "credential.interactive=never", "-c", "http.followRedirects=false",
@@ -147,6 +152,18 @@ class GitHub:
         self.directory = directory
         self.url = "https://github.com/" + owner_repo + ".git"
 
+    async def check_route(self, cwd):
+        # An absolute https:// URL can still be redirected by a global
+        # insteadOf or pushInsteadOf rule. Check both directions. The sentinel
+        # makes a missing match distinguishable from a failed config read.
+        entries = await command(
+            cwd, "-c", "url.https://agentx.invalid/.insteadOf=agentx-test:",
+            "config", "--null", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$")
+        for entry in entries.rstrip("\0").split("\0"):
+            _, sep, prefix = entry.partition("\n")
+            if not sep or self.url.startswith(prefix):
+                raise GitError("Git 地址重写会改变目标，请核对 Windows Git 配置")
+
     async def _credential(self):
         # Resolve through the host account only, outside every working tree.
         # Neither tokens nor the response are written to the task database.
@@ -165,10 +182,11 @@ class GitHub:
                    "User-Agent": "AgentX-Windows", "X-GitHub-Api-Version": "2022-11-28"}
         url = f"https://api.github.com/repos/{self.name}/pulls{path}"
         try:
+            proxy = await asyncio.to_thread(_proxy, "api.github.com")
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25),
                                              cookie_jar=aiohttp.DummyCookieJar()) as client:
                 async with client.request(method, url, allow_redirects=False,
-                                          headers=headers, **kwargs) as response:
+                                          headers=headers, proxy=proxy, **kwargs) as response:
                     if response.status in (401, 403, 404):
                         raise GitError("GitHub 无法访问该 PR，请检查仓库、PR 权限及分支保护")
                     if response.status in (408, 429) or response.status >= 500:
@@ -176,6 +194,8 @@ class GitHub:
                     if response.status not in (200, 201):
                         raise GitError("GitHub 拒绝操作，请检查 PR 冲突、审核要求及 CI 结果")
                     return await response.json()
+        except _ProxyError:
+            raise GitError("Windows 代理配置不可用，请核对 GitHub 网络设置") from None
         except (aiohttp.ClientError, OSError, ValueError):
             raise Transient("GitHub 未返回确认，将重新核对 PR 状态") from None
 
