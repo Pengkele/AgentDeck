@@ -24,6 +24,7 @@ enum AgentXPreview {
         )
         var team = classicTeam
         if !legacy {
+            team.gitDelivery = GitPolicy(repository: "example/MAGIX", mode: "merge")
             team.lead.title = "项目统筹"
             team.coLeads = [role(api, "架构设计", "评估方案对已有项目的影响。")]
             team.executors = [
@@ -40,7 +41,8 @@ enum AgentXPreview {
             Project(
                 id: name.lowercased(), name: name, path: "D:\\Projects\\\(name)",
                 harnesses: index == 0 ? ids : [ids[index - 1]],
-                updatedAt: now - index * 30, config: index == 3 ? nil : (index == 0 ? team : classicTeam)
+                updatedAt: now - index * 30, config: index == 3 ? nil : (index == 0 ? team : classicTeam),
+                gitRepository: legacy ? nil : "example/" + name
             )
         }
         let tools = [
@@ -66,13 +68,27 @@ enum AgentXPreview {
                 tokens: 27430, tokenBreakdown: [
                     TaskTokenUsage(role: "lead", number: 1, harness: "codex", model: "", tokens: 20210, calls: 2),
                     TaskTokenUsage(role: "supervisor", number: 1, harness: "agy", model: "", tokens: 7220, calls: 1)
-                ]
+                ],
+                brief: legacy ? nil : DecisionBrief(stage: "plan", headline: "拖动时间轴时先显示眼前这段，松手后再补齐细节。",
+                    tradeoff: "团队选了按需加载。这样拖动更跟手，也不用把两小时的数据都放进内存。",
+                    risk: "快速拖动时画面会短暂变粗。验收会核对导出精度是否保持不变。", passes: 3)
             ),
             WorkItem(
                 id: "result", projectId: "viewer", goal: "恢复上次关闭时的窗口布局",
                 phase: "awaiting_result", plan: "记住窗口尺寸与面板顺序，兼容外接屏幕。",
                 report: "窗口位置与布局已保存。18 项测试通过，拔下外接屏幕后窗口会回到主屏。",
-                revision: 8, updatedAt: now - 1560, createdAt: now - 3210, round: 2
+                revision: 8, updatedAt: now - 1560, createdAt: now - 3210, round: 2,
+                delivery: legacy ? nil : GitDelivery(
+                    repository: "example/Viewer", mode: "merge", status: "open",
+                    branch: "agentx/9fe1678c-526f-4956-8308-ad1840e4d17b",
+                    base: String(repeating: "f46d", count: 10),
+                    commit: String(repeating: "a25c", count: 10), title: "恢复上次关闭时的窗口布局",
+                    pushed: String(repeating: "a25c", count: 10), pr: 28, files: 3, additions: 84,
+                    deletions: 17, paths: ["Window.swift", "Workspace.swift", "WindowTests.swift"],
+                    checks: 4, passed: true),
+                brief: legacy ? nil : DecisionBrief(stage: "result", headline: "重新打开窗口时，布局会自动恢复。",
+                    tradeoff: "团队补上了拔掉外接屏后的处理，窗口会回到主屏。",
+                    risk: "已通过 18 项测试。仍建议用你的显示器试一次。", passes: 2)
             ),
             WorkItem(
                 id: "working", projectId: "magix", goal: "优化项目索引更新速度",
@@ -98,9 +114,10 @@ enum AgentXPreview {
             deviceId: "00000000-0000-4000-8000-000000000000",
             name: "Studio PC", version: legacy ? "2.0.0" : version, protocolVersion: 1,
             updatedAt: now, harnesses: tools, projects: projects, tasks: work, usage: usage,
-            teamVersion: legacy ? nil : 2,
+            teamVersion: legacy ? nil : 3,
             remote: legacy ? nil : RemoteState(enabled: true, status: "online", provisioned: true,
-                                               streamEnabled: false, streamStatus: "disabled")
+                                               streamEnabled: false, streamStatus: "disabled"),
+            gitVersion: legacy ? nil : 1
         )]
     }
 

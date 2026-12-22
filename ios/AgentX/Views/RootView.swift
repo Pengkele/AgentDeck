@@ -124,6 +124,9 @@ private struct DeviceTabs: View {
             case "review":
                 tab = .inbox
                 inboxPath = [.work("plan")]
+            case "delivery":
+                tab = .inbox
+                inboxPath = [.work("result")]
             case "organization", "members":
                 tab = .inbox
                 inboxPath = [.work("working")]
@@ -237,18 +240,22 @@ extension Snapshot {
 }
 
 extension WorkItem {
-    var needsAction: Bool { ["awaiting_plan", "awaiting_result", "failed"].contains(phase) }
+    var needsAction: Bool { ["awaiting_plan", "awaiting_result", "failed", "delivery_failed"].contains(phase) }
     var closed: Bool { ["completed", "cancelled"].contains(phase) }
     var date: Date { Date(timeIntervalSince1970: TimeInterval(updatedAt)) }
     var status: String {
         switch phase {
         case "research": return "前沿调研中"
-        case "planning": return "制定方案中"
+        case "planning": return (reviewPass ?? 1) > 1 ? "内部复核 · 第 \(reviewPass ?? 1) 次" : "制定方案中"
+        case "internal_hold": return "内审暂停"
         case "awaiting_plan": return "待审方案"
         case "executing": return "执行中"
         case "verifying": return "验证中"
         case "awaiting_result": return "待验收"
-        case "completed": return "已完成"
+        case "delivering": return "交付中"
+        case "merging": return "合并中"
+        case "delivery_failed": return "交付需处理"
+        case "completed": return delivery?.completionLabel ?? "已完成"
         case "cancelled": return "已取消"
         case "failed": return "需处理"
         default: return "未知阶段"
@@ -256,7 +263,7 @@ extension WorkItem {
     }
     var statusColor: Color {
         switch phase {
-        case "failed": return AXPalette.danger
+        case "failed", "delivery_failed": return AXPalette.danger
         case "awaiting_result", "completed": return AXPalette.success
         case "awaiting_plan": return AXPalette.accent
         default: return AXPalette.muted

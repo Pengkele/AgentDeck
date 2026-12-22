@@ -268,12 +268,95 @@ async def test_independent_scout_proposals_and_filing_votes(lab, step, role, fau
     assert cli.successful("synthesize")[0].payload["candidates"] == [
         {"scout": 1, "text": "提案 1"}, {"scout": 2, "text": "提案 2"}
     ]
+    assert cli.successful("synthesize")[0].payload["candidateSources"] == [
+        dict(role="scout", number=c.target, actor=c.acting, focus="自定义职责")
+        for c in cli.successful("survey")
+    ]
     assert Counter((c.role, c.target) for c in cli.successful("screen")) == Counter([
         ("lead", 1), ("lead", 2), ("supervisor", 1), ("supervisor", 2)
     ])
     assert any(c.role == role and c.target == faulty and c.acting != faulty for c in cli.successful(step))
     cli.check_identities()
     cli.check_usage(task)
+
+
+async def test_private_duties_and_decisions_stay_out_of_other_seats_prompts(lab):
+    service, cli = lab
+    cli.now += 3600
+    await service.tick()
+    plan = await settle(service)
+    assert plan["phase"] == "awaiting_plan" and not cli.successful("execute")
+    decide(service, plan, "approve")
+    assert (await settle(service))["phase"] == "awaiting_result"
+    members = engine.team_progress.roster(team())
+    for call in cli.calls:
+        data = call.payload
+        assert ("candidateSources" in data) == (call.step == "synthesize")
+        assert ("objectionSources" in data) == (call.step == "draft")
+        if call.step not in ("survey", "screen", "review", "verify"):
+            continue
+        peers = {(c.role, c.target) for c in cli.successful(call.step)} - {(call.role, call.target)}
+        message = json.dumps(data, ensure_ascii=False)
+        assert data["instructions"] == seat(call.role, call.target)["instructions"]
+        assert data["team"].keys() == members.keys()
+        for role, group in members.items():
+            for n, (original, shown) in enumerate(zip(group, data["team"][role], strict=True), 1):
+                assert shown["title"] == original["title"]
+                if (role, n) in peers:
+                    assert shown["instructions"] == "" and original["instructions"] not in message
+                else:
+                    assert shown["instructions"] == original["instructions"]
+        assert not any(marker in message for marker in ("提案 1", "提案 2", "立项通过", "私有评审记录", "交付记录"))
+        if call.step == "review":
+            assert data["executors"] == team()["executors"] and data["draft"] == APPROVED
+        if call.step == "screen":
+            assert data["idea"] == "汇总方向"
+        if call.step == "verify":
+            assert data["approved"] == APPROVED and data["work"][0]["text"] == "执行完成"
+
+
+async def test_same_actor_multiple_objections_refresh_each_pass(lab):
+    service, cli = lab
+    cli.down["review", "supervisor", 1] = Unavailable("quota")
+    cli.replies["review", "lead", 2] = ["REVISE 保留入口"]
+    cli.replies["review", "supervisor", 1] = ["REVISE 保留入口"]
+    cli.replies["review", "supervisor", 2] = ["REVISE 删除入口", "REVISE 先补兼容测试"]
+    plan = await plan_for(service, cli)
+    drafts = [c.payload for c in cli.successful("draft")]
+    assert len(drafts) == 3 and drafts[1]["objections"] == ["保留入口", "保留入口", "删除入口"]
+    assert drafts[1]["objectionSources"] == [
+        dict(role=role, number=n, actor=2, focus="自定义职责")
+        for role, n in [("lead", 2), ("supervisor", 1), ("supervisor", 2)]
+    ]
+    assert drafts[2]["objections"] == ["先补兼容测试"]
+    assert drafts[2]["objectionSources"] == drafts[1]["objectionSources"][-1:]
+    reviews = cli.successful("review")
+    assert [c.payload.get("previousObjection") for c in reviews] == [
+        None, None, None, "保留入口", "保留入口", "删除入口", None, None, "先补兼容测试",
+    ]
+    assert all("objections" not in c.payload and "objectionSources" not in c.payload for c in reviews)
+    cli.check_usage(plan)
+
+
+async def test_unavailable_during_rereview_never_forwards_predecessor_objection(lab):
+    service, cli = lab
+    cli.replies["review", "supervisor", 1] = ["REVISE 前任专属异议"]
+    cli.replies["review", "supervisor", 2] = ["REVISE 本人专属异议"]
+
+    async def interrupt(call):
+        if (call.step, call.role, call.acting) == ("review", "supervisor", 1) and len(cli.successful("draft")) == 2:
+            cli.down["review", "supervisor", 1] = Unavailable("connection", tokens=2)
+
+    cli.hook = interrupt
+    plan = await plan_for(service, cli)
+    first, retry, own = [c for c in cli.calls if c.step == "review" and c.role == "supervisor"][-3:]
+    assert first.payload["previousObjection"] == "前任专属异议" and not first.success
+    assert (retry.target, retry.acting) == (1, 2) and retry.success
+    assert retry.payload["focus"] == first.payload["focus"]
+    assert "previousObjection" not in retry.payload and "前任专属异议" not in str(retry.payload)
+    assert own.payload["previousObjection"] == "本人专属异议"
+    cli.check_identities()
+    cli.check_usage(plan)
 
 
 @pytest.mark.asyncio

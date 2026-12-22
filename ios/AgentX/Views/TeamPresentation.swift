@@ -13,6 +13,7 @@ extension AgentMember {
         case "supervisor": return "监督"
         case "scout": return "调研"
         case "acceptor": return "验收"
+        case "interpreter": return "翻译员"
         default: return "成员"
         }
     }
@@ -73,7 +74,7 @@ extension AgentMember {
 
     func portrait(_ size: CGFloat, live: Bool) -> some View {
         AgentMascot(role: role, number: number,
-                    state: state == "working" && !live ? "unknown" : state, step: step)
+                    state: state == "working" && !live ? "unknown" : state, step: step, costume: costume)
             .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
@@ -86,7 +87,7 @@ struct MemberGroup: Identifiable, Hashable {
     var id: String { role }
     var label: String {
         ["lead": "负责人", "scout": "调研", "supervisor": "监督",
-         "executor": "执行", "acceptor": "验收"][role] ?? "成员"
+         "executor": "执行", "acceptor": "验收", "interpreter": "翻译员"][role] ?? "成员"
     }
     var focus: AgentMember? {
         members.first { $0.state == "working" }
@@ -98,7 +99,7 @@ struct MemberGroup: Identifiable, Hashable {
 
     static func chart(_ members: [AgentMember]) -> [MemberGroup] {
         let groups = Dictionary(grouping: members, by: \.role)
-        let main = ["lead", "scout", "supervisor", "executor", "acceptor"]
+        let main = ["lead", "scout", "supervisor", "executor", "acceptor", "interpreter"]
         let roles = main + groups.keys.filter { !main.contains($0) }.sorted()
         return roles.compactMap { role in
             guard let rows = groups[role] else { return nil }

@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Permissions follow the phase, never the editable job title.
 enum TeamStage: CaseIterable, Hashable, Identifiable {
-    case lead, supervisor, executor, acceptor, scout
+    case lead, supervisor, executor, acceptor, scout, interpreter
 
     var id: Self { self }
     var title: String {
@@ -11,6 +11,7 @@ enum TeamStage: CaseIterable, Hashable, Identifiable {
         case .supervisor: return "监督人"
         case .executor: return "执行人"
         case .acceptor: return "验收人"
+        case .interpreter: return "翻译员"
         case .scout: return "调研员"
         }
     }
@@ -20,6 +21,7 @@ enum TeamStage: CaseIterable, Hashable, Identifiable {
         case .supervisor: return "checkmark.shield"
         case .executor: return "hammer"
         case .acceptor: return "checklist"
+        case .interpreter: return "text.bubble"
         case .scout: return "binoculars"
         }
     }
@@ -29,6 +31,7 @@ enum TeamStage: CaseIterable, Hashable, Identifiable {
         case .supervisor: return "方案监督"
         case .executor: return "项目执行"
         case .acceptor: return "独立验收"
+        case .interpreter: return "决策解读"
         case .scout: return "前沿调研"
         }
     }
@@ -38,14 +41,15 @@ enum TeamStage: CaseIterable, Hashable, Identifiable {
         case .supervisor: return "审核方案并提出修改意见。"
         case .executor: return "在方案获批后修改项目。"
         case .acceptor: return "按方案核对成果，提出返工意见。"
+        case .interpreter: return "把讨论结论、取舍和风险讲清楚，供你拍板。只读，不参与表决。"
         case .scout: return "按调研周期检查项目并提出建议。"
         }
     }
 
     func limit(extended: Bool) -> Int {
-        if extended { return 32 }
+        if extended && self != .interpreter { return 32 }
         switch self {
-        case .lead, .scout: return 1
+        case .lead, .scout, .interpreter: return 1
         case .supervisor: return 4
         case .executor: return 8
         case .acceptor: return 0
@@ -63,6 +67,7 @@ extension Config {
             case .supervisor: return supervisors
             case .executor: return executors
             case .acceptor: return acceptors ?? []
+            case .interpreter: return [interpreter ?? lead.toolSettings]
             case .scout: return [scout] + (additionalScouts ?? [])
             }
         }
@@ -75,6 +80,7 @@ extension Config {
             case .supervisor: supervisors = newValue
             case .executor: executors = newValue
             case .acceptor: acceptors = newValue
+            case .interpreter: interpreter = newValue.first
             case .scout:
                 if let first = newValue.first { scout = first }
                 additionalScouts = Array(newValue.dropFirst())

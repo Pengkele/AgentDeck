@@ -12,12 +12,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from . import handoff, prompts, team_progress
+from . import decisions, delivery, git_host, handoff, prompts, team_progress
 from .availability import Unavailable, has_peer, network_failure
+from .coordination import Coordination
+from .feedback import evidence_summary
 
 
 _PUBLIC = "id projectId goal phase plan report revision updatedAt createdAt round".split()
-_ACTIVE = {"research", "planning", "executing", "verifying"}
+_GIT_ACTIVE = {"delivering", "merging"}
+_ACTIVE = {"research", "planning", "executing", "verifying"} | _GIT_ACTIVE
 _CLOSED = {"completed", "cancelled"}
 _SECONDS = {"hour": 3600, "day": 86400, "week": 604800}
 _MAX_CORRECTIONS = 2
@@ -70,6 +73,8 @@ def _validate(config):
         raise ValueError("调研周期不正确")
     binding(config.get("lead"))
     binding(config.get("scout"))
+    if "interpreter" in config:
+        binding(config["interpreter"])
     for key in ("coLeads", "additionalScouts", "supervisors", "executors", "acceptors"):
         # Primary lead and first scout remain separate fields in both wire formats.
         included = int(key in ("coLeads", "additionalScouts"))
@@ -98,12 +103,6 @@ def _work_summary(events):
     return [dict(event, text=_short(event["text"], limit)) for event in events[:-1]] + [events[-1]]
 
 
-def _evidence_summary(reviews):
-    # Preserve each decision and criterion number even for 64 reviewers × 12 checks.
-    limit = max(64, 24000 // sum(len(items) for items in reviews))
-    return [[_short(item, limit) for item in items] for items in reviews]
-
-
 def _overlap(first, second):
     # Both are real paths recorded at registration. Compare complete path components.
     a, b = (p.casefold().rstrip(os.sep) + os.sep for p in (first, second))
@@ -111,7 +110,8 @@ def _overlap(first, second):
 
 
 class Engine:
-    def __init__(self, db_path: Path, runner):
+    def __init__(self, db_path: Path, runner, *, mobile_workflow=False):
+        self.mobile_workflow = mobile_workflow
         self._path, self._runner = db_path, runner
         self._started = False
         self._jobs = {}
@@ -140,6 +140,8 @@ class Engine:
             """)
             team_progress.install(conn)
             handoff.install(conn)
+            delivery.install(conn)
+            decisions.install(conn)
             return conn
         except Exception:
             conn.close()
@@ -243,6 +245,13 @@ class Engine:
 
     def _public(self, row):
         result = {key: row[key] for key in _PUBLIC}
+        result.update(decisions.public(self._db, row))
+        if "同岗位接替" in row["plan"] or "同岗位接替" in row["report"]:
+            rotation = handoff.Rotation(self._db, row)
+            for field in ("plan", "report"):
+                result[field] = rotation.relabel(result[field])
+        if data := delivery.public(self._db, row):
+            result["delivery"] = data
         activity = self._activities.get(row["id"])
         if activity and row["running"] and row["phase"] in _ACTIVE:
             result["activity"] = activity.copy()
@@ -304,6 +313,7 @@ class Engine:
         if not cwd or not project_id:
             raise ValueError("未指定项目")
         cwd = os.path.realpath(cwd)
+        git_host.validate(config.get("gitDelivery"), cwd)
         old = self._project(project_id)
         if old and old["cwd"] != cwd and self._occupied(project_id, old["cwd"]):
             raise ValueError("任务结束前不能更换工作目录")
@@ -350,15 +360,27 @@ class Engine:
         """)
         return any(p["projectId"] == project_id or _overlap(p["cwd"], cwd) for p in pending)
 
+    def managed_workspace(self, project_id, cwd):
+        # Only the live job can authorize its own service-created checkout.
+        for key, (_, job) in self._jobs.items():
+            if asyncio.current_task() is job:
+                row = self._row(key)
+                if (row["projectId"] == project_id and row["running"]
+                        and json.loads(row["config"]).get("gitDelivery")):
+                    git = delivery.Delivery(self, row)
+                    git.guard()
+                    return git.tree == Path(cwd)
+        return False
+
     def _create(self, project, goal, survey):
         now, task_id = _now(), str(uuid4())
-        cfg = json.loads(project["config"])
+        cfg = decisions.freeze(json.loads(project["config"]), self.mobile_workflow)
         with self._db:
             self._db.execute("""
                 INSERT INTO ax_tasks(id,projectId,cwd,goal,phase,config,createdAt,updatedAt,remaining,survey)
                 VALUES (?,?,?,?,?,?,?,?,?,?)
             """, (task_id, project["id"], project["cwd"], goal, "research" if survey else "planning",
-                  project["config"], now, now, cfg["minutes"] * 60, survey))
+                  _encode(cfg), now, now, cfg["minutes"] * 60, survey))
             if survey:
                 # Fold missed intervals into one survey after sleep or network downtime.
                 self._db.execute("UPDATE ax_projects SET due=? WHERE id=?",
@@ -399,16 +421,38 @@ class Engine:
         if not isinstance(note, str) or len(note) > 2000:
             raise ValueError("意见不能超过 2000 字")
         phase = row["phase"]
+        config = json.loads(row["config"])
+        managed = bool(config.get("gitDelivery"))
+        if phase in _GIT_ACTIVE:
+            raise ValueError("Git 正在核对远端结果，请稍后刷新")
         if action == "cancel" and phase not in _CLOSED:
             row = self._change(row, "cancelled", running=0)
             if task_id in self._jobs:
                 self._jobs[task_id][1].cancel()
-        elif action == "approve" and phase == "awaiting_plan":
+        elif phase == "awaiting_plan" and action == ("approveGit" if managed else "approve"):
             row = self._change(row, "executing")
             team_progress.queue_checks(self._db, row)
-        elif action == "accept" and phase == "awaiting_result":
+        elif managed and action == "retryGit" and phase == "delivery_failed":
+            stage = delivery.read(self._db, task_id).get("retry")
+            if stage not in _GIT_ACTIVE:
+                raise ValueError("请核对交付状态")
+            row = self._change(row, stage)
+        elif managed and phase == "awaiting_result" and action != "revise":
+            state = delivery.read(self._db, task_id)
+            mode = config["gitDelivery"]["mode"]
+            if action == "mergeGit" and mode == "merge" and state.get("status") == "open":
+                if (not state.get("passed") or not state.get("commit")
+                        or state.get("pushed") != state["commit"] or not state.get("pr")):
+                    raise ValueError("提交尚未核验")
+                row = self._change(row, "merging")
+            elif action == "acceptGit" and state.get("status") in (
+                    "unchanged", {"commit": "committed", "push": "pushed", "pr": "open"}.get(mode, "")):
+                row = self._change(row, "completed")
+            else:
+                raise ValueError("请核对 Git 交付状态，未通过的任务需要返工或取消")
+        elif not managed and action == "accept" and phase == "awaiting_result":
             row = self._change(row, "completed")
-        elif ((action == "revise" and phase in ("awaiting_plan", "awaiting_result"))
+        elif ((action == "revise" and phase in ("awaiting_plan", "awaiting_result", "internal_hold"))
               or (action == "retry" and phase == "failed")):
             if action == "revise" and not note.strip():
                 raise ValueError("请填写修改意见")
@@ -419,7 +463,12 @@ class Engine:
                 previous["feedback"] = note.strip()
             if action == "retry":
                 previous["interruption"] = row["report"]
-            config = self.config(row["projectId"])
+            config = decisions.freeze(self.config(row["projectId"]), self.mobile_workflow)
+            # A new round may change the team, never its repository, delivery
+            # permissions or the checkout containing previous work.
+            config.pop("gitDelivery", None)
+            if managed:
+                config["gitDelivery"] = json.loads(row["config"])["gitDelivery"]
             row = self._change(
                 row, "research" if row["survey"] else "planning",
                 round=row["round"] + 1, config=_encode(config), remaining=config["minutes"] * 60,
@@ -439,7 +488,7 @@ class Engine:
             if not self._occupied(project["id"], project["cwd"]):
                 self._create(project, "自主调研", True)
         for row in self._db.execute("""
-            SELECT * FROM ax_tasks WHERE phase IN ('research','planning','executing','verifying')
+            SELECT * FROM ax_tasks WHERE phase IN ('research','planning','executing','verifying','delivering','merging')
         """).fetchall():
             self._launch(row)
 
@@ -461,7 +510,10 @@ class Engine:
 
     def _fail(self, task_id, reason):
         row = self._row(task_id)
-        if row["phase"] in _ACTIVE:
+        if row["phase"] in _GIT_ACTIVE:
+            delivery.Delivery(self, row).save(error=reason, retry=row["phase"])
+            self._change(row, "delivery_failed", running=0)
+        elif row["phase"] in _ACTIVE:
             warning = "可能已写入部分修改，请先核对工作区。" if row["phase"] in ("executing", "verifying") else ""
             self._change(row, "failed", running=0, report=f"{reason}。{warning}重试需重新审批方案。")
 
@@ -474,18 +526,37 @@ class Engine:
                 """, (task_id, row["revision"]))
                 if not acquired.rowcount:
                     return
-            deadline = asyncio.get_running_loop().time() + row["remaining"]
-            async with asyncio.timeout_at(deadline):
-                await _Round(self, row, deadline).run()
+            if row["phase"] not in _GIT_ACTIVE:
+                deadline = asyncio.get_running_loop().time() + row["remaining"]
+                async with asyncio.timeout_at(deadline):
+                    job = _Round(self, row, deadline)
+                    await job.run()
+                    row = job.row
+            if row["phase"] in _GIT_ACTIVE:
+                merge = row["phase"] == "merging"
+                async with asyncio.timeout(360):
+                    await delivery.Delivery(self, row).finish(merge)
+                self._change(row, "completed" if merge else "awaiting_result", running=0)
         except asyncio.CancelledError:
             self._fail(task_id, "服务中断")
             raise
         except TimeoutError:
-            self._fail(task_id, "工作已超时")
-        except (prompts.InvalidReply, RuntimeError) as error:
+            current = self._row(task_id)
+            if (current["phase"] == "planning"
+                    and decisions.public(self._db, current).get("reviewPass", 0) > 1):
+                self._change(current, "internal_hold", running=0)
+            else:
+                self._fail(task_id, "工作已超时")
+        except prompts.InvalidReply as error:
+            current = self._row(task_id)
+            if current["phase"] in ("planning", "verifying") and self.mobile_workflow:
+                self._change(current, "internal_hold", running=0)
+            else:
+                self._fail(task_id, str(error)[:400])
+        except RuntimeError as error:
             self._fail(task_id, str(error)[:400])
-        except Exception:
-            logging.exception("Unexpected error coordinating task %s", task_id)
+        except Exception as exc:
+            logging.warning("Unexpected error coordinating task %s (%s)", task_id, type(exc).__name__)
             self._fail(task_id, "协调任务时出错")
 
 
@@ -495,6 +566,7 @@ class _Round:
     def __init__(self, engine, row, deadline):
         self.engine, self.row, self.deadline = engine, row, deadline
         self.config = json.loads(row["config"])
+        self.git = delivery.Delivery(engine, row) if self.config.get("gitDelivery") else None
         self.members = team_progress.roster(self.config)
         self.rotation = handoff.Rotation(engine._db, row)
         self.workers = len(self.members["executor"])
@@ -508,6 +580,8 @@ class _Round:
                    for m in members]
             for role, members in self.members.items()
         }
+        self.coord = Coordination(self.members, self.roster, self.reviewers, self.verifiers)
+        self.previous_objections = {}
         self.plan = json.loads(row["proposal"])
 
     def _remaining(self):
@@ -544,16 +618,20 @@ class _Round:
     async def _invoke(self, step, role, number, actor, context):
         self._guard()
         binding = self.members[role][actor - 1]
-        duty = self.members[role][number - 1]
         if actor != number:
             context = dict(context, handoff=dict(
                 assigned=number, acting=actor, cause=self.rotation.unavailable[role, number],
             ))
-        # Custom duties are prompt data only. They never select a command or a permission.
-        message = prompts.prompt(
-            step, goal=self.row["goal"], role=role, number=number, team=self.roster,
-            title=duty.get("title", ""), instructions=duty.get("instructions", ""), **context,
-        )
+        # Never cache private feedback in the context shared by retry attempts.
+        data = self.coord.context(step, role, number, actor, context, self.previous_objections)
+        workspace = self.row["cwd"]
+        if self.git and "base" in self.git.state:
+            self.git.guard()
+            workspace = str(self.git.tree)
+            if step != "interpret":
+                data["gitDelivery"] = self.git.description()
+        goal = self.row["goal"] if step != "interpret" else _short(self.row["goal"], 600)
+        message = prompts.prompt(step, goal=goal, **data)
         task_id = self.row["id"]
         # Progress is ephemeral and never changes an approval revision. It cannot
         # survive cancellation, a failed CLI invocation or a host restart.
@@ -574,7 +652,7 @@ class _Round:
                 with has_peer.set(available):
                     result = await self.engine._runner(
                         role=role, binding={key: binding[key] for key in ("harness", "model", "effort")},
-                        cwd=self.row["cwd"], project_id=self.row["projectId"],
+                        cwd=workspace, project_id=self.row["projectId"],
                         prompt=message, timeout=self._remaining(),
                     )
             except ConnectionError as exc:
@@ -607,8 +685,12 @@ class _Round:
         if self.row["phase"] == "research" and not await self._survey():
             return
         if self.row["phase"] == "planning":
+            if self.git:
+                await self.git.prepare()
             await self._plan()
         elif self.row["phase"] == "executing":
+            if self.git:
+                await self.git.begin()
             await self._execute()
         else:
             raise RuntimeError("阶段异常，已停止执行")
@@ -621,14 +703,14 @@ class _Round:
         recent = [dict(goal=r["goal"][:300], outcome=r["phase"], summary=r["report"][:200]) for r in prior]
         surveys = [await self._ask("survey", "scout", n, recent=recent)
                    for n in range(1, len(self.members["scout"]) + 1)]
-        candidates = [{"scout": n, "text": result["text"]} for n, result in enumerate(surveys, 1)
-                      if result["action"] == "suggest"]
+        candidates, sources = self.coord.candidates(surveys, self.rotation.coverage)
         if not candidates:
             reasons = "\n".join(_short(item["text"], 300) for item in surveys)
             self._advance("completed", hidden=1, running=0, report=reasons)
             return False
         if len(candidates) > 1:
-            chosen = await self._ask("synthesize", "lead", candidates=candidates, recent=recent)
+            chosen = await self._ask("synthesize", "lead", candidates=candidates,
+                                     candidateSources=sources, recent=recent)
             if chosen["action"] == "skip":
                 self._advance("completed", hidden=1, running=0, report=chosen["text"])
                 return False
@@ -644,26 +726,76 @@ class _Round:
         self._advance("planning", goal=idea, survey=0)
         return True
 
+    async def _read(self, step, role, number=1, **context):
+        # A malformed read-only decision can be requested again. Never replay
+        # an executor, infer an approval, or leak the malformed reply.
+        try:
+            return await self._ask(step, role, number, **context)
+        except prompts.InvalidReply:
+            if not self.engine.mobile_workflow:
+                raise
+            self._guard()
+            return await self._ask(step, role, number, formatRetry=True, **context)
+
+    async def _brief(self, stage, passes, discussion, conclusion):
+        if "interpreter" not in self.members:
+            return
+        self._guard()
+        # Explanation is optional. Leave the original proposal, evidence,
+        # workflow deadline and Git permissions under the engine's control.
+        allowance = min(75.0, self._remaining() * 0.12)
+        if allowance < 1:
+            return
+        try:
+            async with asyncio.timeout(allowance):
+                brief = await self._invoke("interpret", "interpreter", 1, 1, dict(
+                    stage=stage, conclusion=_short(conclusion, 3400),
+                    discussion=discussion, passes=passes,
+                ))
+        except (RuntimeError, prompts.InvalidReply, TimeoutError, OSError):
+            self._guard()
+            return
+        self._guard()
+        decisions.record(self.engine._db, self.row, brief=dict(stage=stage, passes=passes, **brief))
+
     async def _plan(self):
-        objections = []
+        objections, sources = [], []
         prior = json.loads(self.row["previous"])
         if "report" in prior:
             prior["report"] = _short(prior["report"], 18000)
         context = dict(workerCount=self.workers, executors=self.config["executors"],
                        budgetMinutes=self.config["minutes"], priorRound=prior)
-        for _ in range(_MAX_CORRECTIONS + 1):
-            self.plan = await self._ask(
-                "draft", "lead", **context, draft=self.plan, objections=objections,
+        discussion = decisions.Discussion()
+        for attempt in range(1, decisions.PLAN_PASSES + 1):
+            self._guard()
+            decisions.record(self.engine._db, self.row, passes=attempt)
+            followup = discussion.followup()
+            if attempt in (4, 7):
+                # A separate read-only session diagnoses the impasse, never
+                # casts a vote. The resulting draft needs a fresh full review.
+                try:
+                    memo = await self._ask("reconcile", "lead", draft=self.plan,
+                                           objections=objections, objectionSources=sources, **followup)
+                    followup["reconciliation"]["resolution"] = memo["text"]
+                except prompts.InvalidReply:
+                    pass  # Advisory only. The original objections are still mandatory.
+            self.plan = await self._read(
+                "draft", "lead", **context, draft=self.plan, objections=objections, objectionSources=sources,
+                **followup,
             )
-            votes = [await self._ask("review", role, n, **context, draft=self.plan)
+            votes = [await self._read("review", role, n, **context, draft=self.plan)
                      for role, n in self.reviewers]
-            objections = [_short(v["text"], 28000 // len(votes)) for v in votes if v["action"] != "approve"]
+            objections, sources, self.previous_objections = self.coord.objections(votes, self.rotation.coverage)
+            discussion.note(objections)
             if not objections:
+                await self._brief("plan", attempt, discussion.brief_context(), self.plan["outline"])
+                intro = self.git.description() + "\n\n" if self.git else ""
                 self._advance("awaiting_plan", running=0, remaining=self._remaining(),
-                              plan=prompts.plan_text(self.plan, self.config) + self.rotation.summary(),
+                              plan=intro + prompts.plan_text(self.plan, self.config) + self.rotation.summary(),
                               proposal=_encode(self.plan))
                 return
-        raise RuntimeError("负责人和监督人多次讨论后仍未达成一致")
+        # No majority override and no approval/notification for a disputed draft.
+        self._advance("internal_hold", running=0, remaining=self._remaining())
 
     async def _perform(self, worker, direction, work):
         for attempt in range(_MAX_CORRECTIONS + 1):
@@ -682,36 +814,66 @@ class _Round:
                 return reply["text"]
             direction = reply["text"]
 
+    def _rework_capabilities(self):
+        # Worker numbers index approved.workers. Preview the same frozen rotation
+        # as execute, without recording a handoff or promising tool availability.
+        rows = []
+        for worker, original in enumerate(self.members["executor"], 1):
+            row = dict(worker=worker, assignedHarness=original["harness"])
+            try:
+                actor = self.rotation.choose(self.members, "executor", worker, "execute")
+            except RuntimeError:
+                # The lead can still stop and report when nobody can take over.
+                row.update(available=False, actor=None)
+            else:
+                binding = self.members["executor"][actor - 1]
+                tool = binding["harness"]
+                row.update(available=True, actor=actor, harness=tool, model=binding["model"],
+                           capability=prompts.EXECUTOR_CAPABILITIES[tool])
+            rows.append(row)
+        return rows
+
     async def _execute(self):
         work = []
         for worker, direction in enumerate(self.plan["workers"], 1):
             blocked = await self._perform(worker, direction, work)
             if blocked:
                 break
-        for attempt in range(_MAX_CORRECTIONS + 1):
+        discussion = decisions.Discussion()
+        for attempt in range(decisions.CHECK_PASSES):
             self._advance("verifying")
+            candidate = await self.git.snapshot() if self.git and not blocked else None
             # Each verifier sees the same approved plan, never a peer's decision.
             history = _work_summary(work)
-            evidence = [await self._ask("verify", role, n, approved=self.plan, work=history)
+            evidence = [await self._read("verify", role, n, approved=self.plan, work=history)
                         for role, n in self.verifiers]
             reviewers = [(role, self.rotation.coverage.get((role, n, "verify"), n))
                          for role, n in self.verifiers]
-            feedback = dict(approved=self.plan, work=history, evidence=_evidence_summary(evidence),
+            feedback = dict(approved=self.plan, work=history, evidence=evidence_summary(evidence),
                             reviewers=reviewers)
             if reviewers != self.verifiers:
                 feedback["reviewDuties"] = self.verifiers
             passed = all(item.startswith("PASS ") for review in evidence for item in review)
-            if blocked or passed or attempt == _MAX_CORRECTIONS:
+            discussion.note(item for review in evidence for item in review if item.startswith("FAIL "))
+            if blocked or passed or attempt == decisions.CHECK_PASSES - 1:
                 break
-            fix = await self._ask("rework", "lead", **feedback)
+            fix = await self._ask("rework", "lead", **feedback, **discussion.followup(),
+                                  executorCapabilities=self._rework_capabilities())
             if fix["action"] == "stop":
                 blocked = fix["text"]
                 break
             self._advance("executing")
             team_progress.queue_checks(self.engine._db, self.row)
             blocked = await self._perform(fix["worker"], fix["text"], work)
+        if not passed and not blocked:
+            if self.git:
+                self.git.save(status="blocked", passed=False, error="复核未通过，本轮代码保留在任务目录")
+            self._advance("internal_hold", running=0, remaining=self._remaining())
+            return
         summary = await self._ask("report", "lead", **feedback, blocked=blocked)
-        verdict = "执行受阻" if blocked else ("验收通过" if passed else "存在未通过项")
+        if not blocked and passed:
+            await self._brief("result", attempt + 1, discussion.brief_context(), summary["text"])
+        verdict = "执行受阻" if blocked else "验收通过"
         lines = [verdict, summary["text"]]
         if blocked:
             lines.append(blocked)
@@ -724,4 +886,11 @@ class _Round:
             for item in review:
                 status, number, proof = item.split(" ", 2)
                 lines.append(f"{number}. {'通过' if status == 'PASS' else '未通过'}　{proof}")
-        self._advance("awaiting_result", running=0, report="\n".join(lines) + self.rotation.summary())
+        report = "\n".join(lines) + self.rotation.summary()
+        if self.git:
+            if blocked or not passed:
+                self.git.save(status="blocked", passed=False, error="未通过全部检查，未交付本轮代码")
+            elif await self.git.reviewed(candidate, summary.get("commitTitle"), len(self.plan["checks"])):
+                self._advance("delivering", running=1, report=report)
+                return
+        self._advance("internal_hold" if blocked else "awaiting_result", running=0, report=report)

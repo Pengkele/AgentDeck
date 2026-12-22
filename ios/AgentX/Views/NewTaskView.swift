@@ -69,6 +69,10 @@ struct NewTaskView: View {
                     }
                     .font(.footnote)
                     .foregroundStyle(AXPalette.muted)
+                    if let policy = project.config?.gitDelivery {
+                        Label("Git · " + GitPolicy.title(policy.mode), systemImage: "arrow.triangle.branch")
+                            .font(.footnote).foregroundStyle(AXPalette.accent)
+                    }
                     Button {
                         focused = false
                         showingSettings = true

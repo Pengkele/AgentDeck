@@ -33,18 +33,24 @@ cleanup() {
 }
 trap cleanup EXIT
 echo "Starting $model on $runtime at $(date -u)"
-# Let CoreSimulator start while Xcode compiles. Xcode waits for the selected
-# simulator before launching the test host.
-xcrun simctl boot "$device"
+# Start the loopback fixture before the first simulator boot puts pressure
+# on the host. A cold Intel runner can take tens of seconds to initialise.
 rm -f "$fixture"
 python3 scripts/ios-pin-test.py "$fixture" &
 server=$!
-for i in {1..50}; do
-  [[ -s "$fixture" ]] && break
-  kill -0 "$server"
-  sleep 0.2
+xcrun simctl boot "$device"
+for i in {1..120}; do
+  if [[ -s "$fixture" ]]; then break; fi
+  if ! kill -0 "$server" 2>/dev/null; then
+    echo "The simulator TLS fixture stopped before publishing its configuration" >&2
+    exit 1
+  fi
+  sleep 1
 done
-[[ -s "$fixture" ]]
+if [[ ! -s "$fixture" ]]; then
+  echo "Timed out waiting for simulator TLS fixture" >&2
+  exit 1
+fi
 
 # Scope the loopback exception to the simulator's debug build.
 python3 - "$build/TestApp.plist" "$fixture" "$consent" <<'PY'
@@ -89,11 +95,26 @@ else
   [[ ! -e "$app/AgentXStreamConsent.bin" ]]
 fi
 xcrun --sdk macosx swiftc scripts/ios-check-preview.swift -o "$build/check-preview"
+xcodebuild "${options[@]}" -test-timeouts-enabled YES \
+  -default-test-execution-time-allowance 60 test-without-building
+
+# The app-hosted XCTest writes synthetic WidgetKit layout previews here. Keep
+# the normal screenshots and test result even if Xcode removed its test host.
+container="$(xcrun simctl get_app_container "$device" com.pengkele.agentdeck.native data 2>/dev/null || true)"
+if [[ -n "$container" ]]; then
+  for color in light dark; do
+    preview="$container/Documents/$color-widgets.png"
+    if [[ -s "$preview" ]]; then
+      cp "$preview" "$shots/" || echo "Could not copy $color widget preview"
+    fi
+  done
+fi
+
 xcrun simctl install "$device" "$app"
 echo "Starting screen capture at $(date -u)"
 for color in light dark; do
   xcrun simctl ui "$device" appearance "$color"
-  for screen in inbox review organization members mascots projects team usage devices scan connection voice; do
+  for screen in inbox review delivery organization members mascots projects team usage devices scan connection voice; do
     xcrun simctl launch --terminate-running-process "$device" com.pengkele.agentdeck.native \
       -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN -AgentXPreview -Screen "$screen"
     # Cold launch may return before SwiftUI has drawn the first frame.
@@ -116,26 +137,40 @@ for color in light dark; do
     done
     if [[ "$color" == "light" && ("$screen" == "organization" || "$screen" == "mascots") ]]; then
       # Only original vector art and the synthetic project above are recorded.
-      xcrun simctl io "$device" recordVideo --codec=h264 "$shots/$screen.mp4" &
-      capture=$!
-      sleep 6
-      kill -INT "$capture" 2>/dev/null || true
-      wait "$capture" || true
+      # Cold simctl can miss an interrupt sent before recording starts.
+      # Bound the optional clip independently of stills and XCTest. Only
+      # publish a finished, reasonably sized clip from this attempt.
+      python3 - "$device" "$build/$screen.mp4" "$shots" <<'PY'
+from pathlib import Path
+import os, signal, subprocess, sys
+device, path, shots = sys.argv[1:]
+clip = Path(path)
+clip.unlink(missing_ok=True)
+recorder = subprocess.Popen(
+    ["xcrun", "simctl", "io", device, "recordVideo", "--codec=h264", path],
+    start_new_session=True)
+try:
+    for delay in (6, 6, 4):
+        try:
+            recorder.wait(timeout=delay)
+            break
+        except subprocess.TimeoutExpired:
+            recorder.send_signal(signal.SIGINT)
+    if recorder.wait(timeout=5) == 0 and clip.exists() and 0 < clip.stat().st_size <= 48 * 1024**2:
+        clip.replace(Path(shots) / clip.name)
+    else:
+        print("::warning::Simulator did not produce a usable video for", clip.name)
+except subprocess.TimeoutExpired:
+    print("::warning::Stopped a stalled simulator recording for", clip.name)
+finally:
+    if recorder.poll() is None:
+        try:
+            os.killpg(recorder.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        recorder.wait(timeout=5)
+PY
     fi
   done
 done
 xcrun simctl terminate "$device" com.pengkele.agentdeck.native || true
-xcodebuild "${options[@]}" -test-timeouts-enabled YES \
-  -default-test-execution-time-allowance 60 test-without-building
-
-# The app-hosted XCTest writes synthetic WidgetKit layout previews here. Keep
-# the normal screenshots and test result even if Xcode removed its test host.
-container="$(xcrun simctl get_app_container "$device" com.pengkele.agentdeck.native data 2>/dev/null || true)"
-if [[ -n "$container" ]]; then
-  for color in light dark; do
-    preview="$container/Documents/$color-widgets.png"
-    if [[ -s "$preview" ]]; then
-      cp "$preview" "$shots/" || echo "Could not copy $color widget preview"
-    fi
-  done
-fi

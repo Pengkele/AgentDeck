@@ -127,6 +127,7 @@ async def _check(root: Path, direct: bool):
             "review": dict(action="approve", text="ok"),
             "execute": dict(action="done", text="ok"),
             "verify": dict(results=["PASS 1 sample"]),
+            "interpret": dict(headline="示例任务", tradeoff="只修改测试文件", risk="仅验证本机示例"),
             "report": dict(text="finished"),
         }
         return dict(text=json.dumps(replies[step]), tokens=52)
@@ -233,7 +234,7 @@ async def _check(root: Path, direct: bool):
                 base = f"tasks/{task['id']}/"
                 team = await call("GET", base + "team")
                 names = {(m["role"], m["number"]): m["nickname"] for m in team["members"]}
-                assert len(set(names.values())) == len(names) == 8
+                assert len(set(names.values())) == len(names) == 9
                 await call("POST", base + "decision", dict(action="approve", revision=task["revision"]))
                 active = (await call("GET", "state"))["tasks"][0]["activity"]
                 live = await call("GET", base + "team")
@@ -247,9 +248,9 @@ async def _check(root: Path, direct: bool):
                 task, = state["tasks"]
                 assert task["phase"] == "awaiting_result" and "同岗位接替" in task["report"]
                 assert attempts == [(1, 1, "codex"), (1, 2, "claude"), (2, 2, "claude")]
-                assert len(steps) == 9 and ("verify", "supervisor") in steps and ("verify", "acceptor") in steps
+                assert len(steps) == 11 and ("verify", "supervisor") in steps and ("verify", "acceptor") in steps
                 usage = {row["harness"]: row["tokens"] for row in state["usage"]}
-                assert usage == {"codex": 6 * 52 + 7, "claude": 2 * 52} and task["tokens"] == sum(usage.values())
+                assert usage == {"codex": 8 * 52 + 7, "claude": 2 * 52} and task["tokens"] == sum(usage.values())
                 assert all(t["nickname"] == names[t["role"], t["number"]] for t in task["tokenBreakdown"])
                 await call("POST", base + "decision", dict(action="accept", revision=task["revision"]))
                 final = await call("GET", base + "team")

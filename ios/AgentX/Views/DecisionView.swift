@@ -18,16 +18,40 @@ struct DecisionView: View {
                     VStack(alignment: .leading, spacing: 20) {
                         ConnectionNote()
                         heading(item)
-                        if !item.needsAction && !item.closed { TaskTeamPanel(item: item) }
-                        if !item.report.trimmed.isEmpty {
-                            content(item.phase == "failed" ? "中断原因" : "负责人反馈", value: item.report)
+                        if let brief = item.currentBrief {
+                            BriefPanel(brief: brief, prompt: item.decisionPrompt)
+                                .id(item.revision)
                         }
+                        if item.phase == "internal_hold" {
+                            Text("内审尚未通过。团队已暂停，不会自动执行或交付。")
+                                .foregroundStyle(AXPalette.muted).axPanel()
+                        }
+                        if let delivery = item.delivery {
+                            GitPanel(data: delivery, phase: item.phase)
+                        }
+                        if !item.needsAction && !item.closed { TaskTeamPanel(item: item) }
                         if !item.plan.trimmed.isEmpty {
-                            if item.report.trimmed.isEmpty {
+                            if item.report.trimmed.isEmpty && item.currentBrief == nil {
                                 content("负责人方案", value: item.plan)
                             } else {
                                 DisclosureGroup("查看方案") {
                                     bodyText(item.plan)
+                                        .padding(.top, 10)
+                                }
+                                .axPanel()
+                            }
+                        }
+                        if !item.report.trimmed.isEmpty {
+                            let parts = item.report.components(separatedBy: "\n\n监督 1 · ")
+                            if item.currentBrief != nil {
+                                DisclosureGroup("负责人反馈") { bodyText(parts[0]).padding(.top, 10) }
+                                    .axPanel()
+                            } else {
+                                content(item.phase == "failed" ? "中断原因" : "负责人反馈", value: parts[0])
+                            }
+                            if parts.count > 1 {
+                                DisclosureGroup("逐项验收记录") {
+                                    bodyText("监督 1 · " + parts.dropFirst().joined(separator: "\n\n监督 1 · "))
                                         .padding(.top, 10)
                                 }
                                 .axPanel()
@@ -53,9 +77,12 @@ struct DecisionView: View {
                         .accessibilityLabel(pinned ? "取消固定到小组件" : "固定到小组件")
                     }
                     #endif
-                    if !item.closed {
+                    if !item.closed && !["delivering", "merging"].contains(item.phase) {
                         ToolbarItem(placement: .topBarTrailing) {
                             Menu {
+                                if item.phase == "internal_hold" {
+                                    Button("补充条件", systemImage: "square.and.pencil") { revising = item }
+                                }
                                 Button("取消任务", systemImage: "stop.circle", role: .destructive) {
                                     cancelling = item
                                 }
@@ -86,7 +113,8 @@ struct DecisionView: View {
             Button("取消任务", role: .destructive) { submit(captured, action: "cancel") }
             Button("保留", role: .cancel) {}
         } message: { _ in
-            Text("将停止后续工作，已写入的改动会保留。")
+            Text(item?.delivery == nil ? "将停止后续工作，已写入的改动会保留。" :
+                    "将停止后续工作，保留任务副本、已推送的分支和 PR。")
         }
         .sheet(item: $revising) { captured in
             RevisionView(item: captured)
@@ -134,23 +162,27 @@ struct DecisionView: View {
     private func actions(_ captured: WorkItem) -> some View {
         let failed = captured.phase == "failed"
         let reviewing = captured.phase == "awaiting_plan"
-        let title = failed ? "重新拟案" : (reviewing ? "批准执行" : "验收完成")
-        let action = failed ? "retry" : (reviewing ? "approve" : "accept")
+        let gitFailed = captured.phase == "delivery_failed"
+        let action = captured.decisionAction
+        let title = failed ? "重新拟案" : (gitFailed ? (captured.delivery?.retry == "merging" ? "重试合并" : "重试交付") :
+            (reviewing ? "批准执行" : (action == "mergeGit" ? "验收并合并 dev" : "验收完成")))
         let missingText = !failed && (reviewing ? captured.plan : captured.report).trimmed.isEmpty
         return HStack(spacing: 12) {
-            if !failed {
+            if !failed && !gitFailed {
                 Button(reviewing ? "修改方案" : "再来一轮") { revising = captured }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
             }
-            Button { submit(captured, action: action) } label: {
-                Group {
-                    if busy { ProgressView().tint(.white) } else { Text(title).bold() }
+            if let action {
+                Button { submit(captured, action: action) } label: {
+                    Group {
+                        if busy { ProgressView().tint(.white) } else { Text(title).bold() }
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+                .axPrimaryAction()
+                .disabled(missingText)
             }
-            .axPrimaryAction()
-            .disabled(missingText)
         }
         .disabled(!store.canWrite || busy)
         .padding(.horizontal, 18)
@@ -165,7 +197,7 @@ struct DecisionView: View {
             defer { busy = false }
             do {
                 try await store.decide(captured, action: action, note: "")
-                dismiss()
+                if !["mergeGit", "retryGit"].contains(action) { dismiss() }
             } catch {
                 self.error = error.localizedDescription
             }

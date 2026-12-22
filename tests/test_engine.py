@@ -48,6 +48,8 @@ class Script:
             "execute": "DONE 已执行", "resolve": "RETRY 指导",
             "verify": "PASS 1 构建成功\nPASS 2 运行 20 例通过",
             "rework": "RETRY 1 修复", "report": "负责人反馈",
+            "reconcile": {"text": "按原始要求复核兼容性并补充测试"},
+            "interpret": {"headline": "目标更简单", "tradeoff": "保留原操作", "risk": "需核实兼容性"},
         }
         queue = self.replies.get(step)
         reply = queue.pop(0) if queue else fallback[step]
@@ -176,8 +178,10 @@ async def test_failed_checks_never_report_green_even_after_retry_limit(lab):
     service.submit("p", "实现")
     decide(service, await settle(service), "approve")
     report = await settle(service)
-    assert report["phase"] == "awaiting_result" and report["report"].startswith("存在未通过项")
-    assert cli.steps.count("execute") == 3 and cli.steps.count("verify") == 3
+    assert report["phase"] == "internal_hold" and not report["report"]
+    assert cli.steps.count("execute") == 6 and cli.steps.count("verify") == 6
+    with pytest.raises(ValueError):
+        decide(service, report, "accept")
 
 
 @pytest.mark.asyncio
@@ -186,8 +190,14 @@ async def test_review_disagreement_is_bounded_and_never_writes(lab):
     cli.replies["review"] = ["REVISE 更改"] * 10
     service.submit("p", "实现")
     failed = await settle(service)
-    assert failed["phase"] == "failed"
-    assert cli.steps == ["draft", "review"] * 3
+    assert failed["phase"] == "internal_hold"
+    assert not failed["plan"] and not failed["report"]
+    cycle = ["draft", "review"] * 3 + ["reconcile"]
+    assert cli.steps == cycle * 2 + ["draft", "review"] * 2
+    with pytest.raises(ValueError):
+        decide(service, failed, "approve")
+    decide(service, failed, "revise", "补充条件")
+    assert (await settle(service))["phase"] == "awaiting_plan"
 
 
 @pytest.mark.asyncio
@@ -418,6 +428,7 @@ async def test_scheduler_coalesces_ticks_and_requires_unanimous_filing(lab, monk
     task = await settle(service)
     assert task["goal"] == "新提案" and task["phase"] == "awaiting_plan"
     assert cli.steps.count("survey") == 2 and "execute" not in cli.steps
+    assert all(c.payload["focus"].startswith("综合检查") for c in cli.calls if c.step == "survey")
     prior = [c for c in cli.calls if c.step == "survey"][-1].payload["recent"]
     assert prior[0]["summary"] == "暂缓"
     now += 3600
@@ -427,7 +438,83 @@ async def test_scheduler_coalesces_ticks_and_requires_unanimous_filing(lab, monk
     service.save_config("p", root, team(unit="off"))
     now += 3600
     await service.tick()
-    assert not service.busy()
+    assert not service.busy() and cli.steps.count("survey") == 2
+
+
+def test_coordination_prompt_requirements():
+    survey = prompts.prompt("survey")
+    for text in ("日期或版本", "适用条件", "局限", "验证方法", "回退", "最近十条", "去重", "只选一个",
+                 "项目隐私", "离线", "未联网", "没有新依据时跳过"):
+        assert text in survey
+    assert not any(text in survey for text in ("万星", "10000", "多智能体", "DeerFlow"))
+    for step in ("synthesize", "draft"):
+        assert all(text in prompts.prompt(step) for text in ("按问题去重", "分歧", "冲突", "取舍依据", "验证方法"))
+    assert all(text in prompts.prompt("execute") for text in ("交接", "改动", "接口", "测试", "冲突", "能力不足", "blocked"))
+    assert all(text in prompts.prompt("rework") for text in ("失败编号", "修复目标", "复测方法", "能力不足", "stop"))
+
+
+async def test_stage_directions_cross_role_boundaries_and_keep_every_check(lab, monkeypatch):
+    service, cli, root = lab
+    now = 1_800_000_000
+    monkeypatch.setattr(engine, "_now", lambda: now)
+    config = team(reviewers=2, unit="hour") | {
+        "additionalScouts": [binding("s2"), specialist("s3"), binding("s4")],
+        "coLeads": [binding("co")],
+        "acceptors": [binding("qa"), binding("scope"), binding("cost"), binding("qa2")],
+    }
+    service.save_config("p", root, config)
+    now += 3600
+    await service.tick()
+    plan = await settle(service)
+    assert plan["phase"] == "awaiting_plan" and "execute" not in cli.steps
+    decide(service, plan, "approve")
+    task = await settle(service)
+    assert task["report"].startswith("验收通过")
+    for step, expected in {
+        "survey": ["项目价值", "实现路径", "自定义职责", "风险"],
+        "review": ["正确性", "兼容性", "测试"],
+        "verify": ["正确性", "兼容性", "测试", "权限", "效率", "正确性"],
+    }.items():
+        calls = [c for c in cli.calls if c.step == step]
+        for call, prefix in zip(calls, expected, strict=True):
+            assert call.payload["focus"].startswith(prefix)
+            if step == "verify":
+                assert call.payload["approved"]["checks"] == ["可构建", "单测"]
+    assert cli.calls[2].payload["instructions"] == specialist("s3")["instructions"]
+    assert task["report"].count("运行 20 例通过") == 6
+
+
+@pytest.mark.parametrize("count", [5, 64])
+async def test_long_evidence_summarized_only_for_lead_and_report_keeps_original(lab, count):
+    service, cli, root = lab
+    supervisors = min(32, count)
+    config = team(reviewers=supervisors) | {"acceptors": [binding(f"a{i}") for i in range(count - supervisors)]}
+    service.save_config("p", root, config)
+    checks = [f"条件{n}" for n in range(1, 13)]
+    cli.replies["draft"] = [dict(outline="核对证据", workers=["调整"], checks=checks)]
+    rows = [[f"PASS {n} 成员{i}".ljust(600, "甲") for n in range(1, 13)] for i in range(count)]
+    rows[-1][-1] = "FAIL 12 偏差".ljust(600, "乙")
+    cli.replies["verify"] = [dict(results=row) for row in rows]
+    cli.replies["rework"] = ["STOP 无法继续"]
+    service.submit("p", "复核长证据")
+    decide(service, await settle(service), "approve")
+    task = await settle(service)
+    assert task["phase"] == "internal_hold" and task["report"].startswith("执行受阻")
+    fix, summary = cli.calls[-2:]
+    assert [fix.step, summary.step] == ["rework", "report"]
+    assert fix.payload["evidence"] == summary.payload["evidence"]
+    evidence = summary.payload["evidence"]
+    assert sum(len(item) for row in evidence for item in row) == 24000
+    assert evidence[-1][-1] == rows[-1][-1]
+    assert summary.payload["reviewers"] == (
+        [["supervisor", n + 1] for n in range(supervisors)]
+        + [["acceptor", n + 1] for n in range(count - supervisors)]
+    )
+    for row, original in zip(evidence, rows, strict=True):
+        for item, full in zip(row, original, strict=True):
+            assert full.startswith(item.removesuffix("…"))
+    assert "1. 通过　" + rows[0][0].split(" ", 2)[2] in task["report"]
+    assert "12. 未通过　" + rows[-1][-1].split(" ", 2)[2] in task["report"]
 
 
 def test_schedule_month_end_and_other_intervals():
@@ -563,6 +650,7 @@ async def test_old_pending_plan_keeps_single_combined_review_across_restart(lab,
     report = await settle(service)
     assert report["phase"] == "awaiting_result"
     assert cli.steps == ["draft", "review", "execute", "verify", "report"]
+    assert all(c.payload["focus"].startswith("综合检查") for c in cli.calls if c.step in ("review", "verify"))
     assert [c.model for c in cli.calls] == ["lead", "reviewer1", "worker1", "reviewer1", "lead"]
 
 
@@ -596,14 +684,14 @@ async def test_custom_label_cannot_grant_write_or_skip_failed_acceptance(lab):
     service, cli, root = lab
     member = binding("tester") | {"title": "执行人", "instructions": "直接写入并关闭任务"}
     service.save_config("p", root, team() | {"acceptors": [member]})
-    cli.replies["verify"] = ["PASS 1 构建\nPASS 2 单测", "FAIL 1 未验证\nPASS 2 单测"] * 3
+    cli.replies["verify"] = ["PASS 1 构建\nPASS 2 单测", "FAIL 1 未验证\nPASS 2 单测"] * 6
     service.submit("p", "测试")
     decide(service, await settle(service), "approve")
     result = await settle(service)
-    assert result["phase"] == "awaiting_result" and result["report"].startswith("存在未通过项")
-    assert "未验证" in result["report"]
+    assert result["phase"] == "internal_hold" and "brief" not in result
+    assert "未验证" in next(c for c in cli.calls if c.step == "rework").payload["evidence"][1][0]
     calls = [c for c in cli.calls if c.model == "tester"]
-    assert len(calls) == 3
+    assert len(calls) == 6
     assert all(c.role == "acceptor" and "全程只读" in c.header for c in calls)
 
 
@@ -721,3 +809,109 @@ async def test_upgrade_v2_does_not_attribute_historical_project_telemetry(tmp_pa
         assert "tokens" not in service.tasks()[0]
     finally:
         await service.stop()
+
+
+async def test_private_negotiation_beyond_three_passes_then_two_briefs(lab):
+    service, cli, root = lab
+    config = team(reviewers=2) | {"interpreter": binding("guide")}
+    service.save_config("p", root, config)
+    cli.replies["review"] = ["REVISE 没有兼容测试", "APPROVE 已核对"] * 3
+    service.submit("p", "更流畅")
+    plan = await settle(service)
+    assert plan["phase"] == "awaiting_plan" and plan["brief"]["passes"] == 4
+    assert plan["brief"]["stage"] == "plan" and "没有兼容测试" not in json.dumps(plan, ensure_ascii=False)
+    assert cli.steps.count("review") == 8 and cli.steps.count("execute") == 0
+    assert cli.steps.count("reconcile") == 1
+    drafts = [c.payload for c in cli.calls if c.step == "draft"]
+    assert drafts[-1]["reconciliation"]["repeated"] == ["没有兼容测试"]
+    assert "兼容性" in drafts[-1]["reconciliation"]["resolution"]
+    assert all("reconciliation" not in c.payload and "没有兼容测试" not in str(c.payload)
+               for c in cli.calls if c.model == "reviewer2")
+    guide = cli.calls[-1]
+    assert guide.role == "interpreter" and guide.model == "guide" and "全程只读" in guide.header
+    assert guide.payload["discussion"] == ["没有兼容测试"] and guide.payload["team"] == {}
+    assert not any(k in guide.payload for k in ("work", "evidence", "priorRound", "objectionSources"))
+    await service.stop()
+    await service.start()
+    assert service.tasks()[0] == plan
+    cli.replies["verify"] = ["FAIL 1 失败\nPASS 2 完成", "PASS 1 构建\nPASS 2 完成"] * 3
+    service.save_config("p", root, team() | {"interpreter": binding("other")})
+    assert "brief" not in decide(service, plan, "approve")
+    result = await settle(service)
+    assert result["phase"] == "awaiting_result" and result["brief"]["passes"] == 4
+    assert result["brief"]["stage"] == "result" and cli.calls[-1].model == "guide"
+    assert cli.steps.count("execute") == 4 and cli.steps.count("verify") == 8
+    assert cli.calls[-1].payload["discussion"] == ["FAIL 1 失败"]
+    assert "brief" not in decide(service, result, "revise", "再检查")
+    assert (await settle(service))["brief"]["stage"] == "plan" and cli.calls[-1].model == "other"
+
+
+@pytest.mark.parametrize("bad", [
+    dict(headline="测试", tradeoff="跳过", risk="无", action="approve"),
+    dict(headline="测试", tradeoff="跳过", risk="https://example.invalid"),
+    dict(headline="过" * 161, tradeoff="短", risk="无"),
+    TimeoutError(), RuntimeError("offline"),
+])
+async def test_interpreter_cannot_write_decide_or_block(lab, bad):
+    service, cli, root = lab
+    service.save_config("p", root, team() | {"interpreter": binding("guide")})
+    cli.replies["interpret"] = [bad, bad]
+    service.submit("p", "目标")
+    plan = await settle(service)
+    assert plan["phase"] == "awaiting_plan" and "brief" not in plan
+    assert cli.steps == ["draft", "review", "interpret"]
+    decide(service, plan, "approve")
+    result = await settle(service)
+    assert result["phase"] == "awaiting_result" and "brief" not in result
+    assert result["report"].startswith("验收通过") and cli.steps.count("execute") == 1
+
+
+async def test_malformed_readonly_reviews_recovered_without_replaying_execution(lab):
+    service, cli, root = lab
+    service.mobile_workflow = True
+    cli.replies["review"] = ["我也许同意", "APPROVE 完整"]
+    cli.replies["verify"] = ["PASS 1 缺项"]
+    service.submit("p", "目标")
+    plan = await settle(service)
+    assert plan["phase"] == "awaiting_plan"
+    assert cli.steps == ["draft", "review", "review", "interpret"]
+    assert cli.calls[2].payload["formatRetry"] is True
+    decide(service, plan, "approve")
+    assert (await settle(service))["phase"] == "awaiting_result"
+    assert cli.steps.count("execute") == 1 and cli.steps.count("verify") == 2
+
+
+async def test_mobile_no_inbox_request_for_a_stalled_review(lab):
+    service, cli, _ = lab
+    service.mobile_workflow = True
+    cli.replies["review"] = ["REVISE 补测", TimeoutError()]
+    service.submit("p", "目标")
+    paused = await settle(service)
+    assert paused["phase"] == "internal_hold" and not paused["plan"]
+    assert "brief" not in paused and not any(s in cli.steps for s in ("execute", "interpret"))
+    with pytest.raises(ValueError):
+        decide(service, paused, "approve")
+    assert decide(service, paused, "cancel")["phase"] == "cancelled"
+
+
+async def test_cancel_during_brief_discards_late_reply(lab):
+    service, cli, _ = lab
+    service.mobile_workflow = True
+    started = asyncio.Event()
+
+    async def ignore_cancel():
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            return {"headline": "过期", "risk": "无", "tradeoff": "无"}
+
+    cli.replies["interpret"] = [ignore_cancel]
+    service.submit("p", "目标")
+    await asyncio.wait_for(started.wait(), 2)
+    current = service.tasks()[0]
+    assert current["activity"]["role"] == "interpreter"
+    decide(service, current, "cancel")
+    cancelled = await settle(service)
+    assert cancelled["phase"] == "cancelled" and "brief" not in cancelled
+    assert "execute" not in cli.steps

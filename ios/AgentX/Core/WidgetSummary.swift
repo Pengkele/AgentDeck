@@ -4,9 +4,9 @@ import Foundation
 // be tested without App Group entitlements. Never share a raw Snapshot.
 extension Snapshot {
     func widgetSummary(at date: Date, pinnedTaskID: String? = nil) -> WidgetSnapshot {
-        let review = tasks.filter { ["awaiting_plan", "awaiting_result", "failed"].contains($0.phase) }
+        let review = tasks.filter { ["awaiting_plan", "awaiting_result", "failed", "delivery_failed"].contains($0.phase) }
         let active = tasks.filter {
-            ["research", "planning", "executing", "verifying"].contains($0.phase)
+            ["research", "planning", "executing", "verifying", "delivering", "merging"].contains($0.phase)
         }
         let latestMember = active.filter { $0.activity != nil }.max {
             ($0.activity?.startedAt ?? 0) < ($1.activity?.startedAt ?? 0)

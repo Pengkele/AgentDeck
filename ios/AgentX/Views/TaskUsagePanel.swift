@@ -32,7 +32,7 @@ struct TaskUsagePanel: View {
 
     private func member(_ row: TaskTokenUsage) -> String {
         let label = [
-            "lead": "负责人", "supervisor": "监督", "scout": "调研", "executor": "执行", "acceptor": "验收"
+            "lead": "负责人", "supervisor": "监督", "scout": "调研", "executor": "执行", "acceptor": "验收", "interpreter": "翻译员"
         ][row.role] ?? "成员"
         let seat = row.nickname.map { "\($0) · \(label) \(row.number)" } ?? "\(label) \(row.number)"
         return "\(seat) · \(toolName(row.harness))"

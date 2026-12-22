@@ -25,6 +25,7 @@ ANSWERS = {
     "review": dict(action="approve", text="Fixture scope verified."),
     "execute": dict(action="done", text="Fixture written."),
     "verify": dict(results=["PASS 1 local-check.txt verified by fixture"]),
+    "interpret": dict(headline="示例任务", tradeoff="只修改测试文件", risk="仅验证本机示例"),
     "report": dict(text="Done."),
 }
 
@@ -62,7 +63,7 @@ async def exercise(host, base, qr, project_id, marker, stages):
         await request("PUT", url + "/config", team)
         await request("POST", url + "/tasks", dict(goal="Write the fixture only after approval."))
         plan = await until("awaiting_plan")
-        assert stages == ["draft", "review"] and not marker.exists()
+        assert stages == ["draft", "review", "interpret"] and not marker.exists()
         await host.engine.stop()
         await host.engine.start()
         assert (await until("awaiting_plan"))["revision"] == plan["revision"]
@@ -72,7 +73,8 @@ async def exercise(host, base, qr, project_id, marker, stages):
         assert marker.read_text().strip() == "LOCAL_ONLY"
         await request("POST", target, dict(action="accept", revision=final["revision"]))
         await until("completed")
-        assert stages == list(ANSWERS)
+        assert stages == ["draft", "review", "interpret", "execute", "verify", "report", "interpret"]
+        assert final["brief"]["stage"] == "result"
         assert {item["harness"] for item in host.engine.usage()} == MODELS.keys()
         print("Approved, verified and accepted. Local fixture only.")
 

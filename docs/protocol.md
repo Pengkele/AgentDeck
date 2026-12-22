@@ -8,27 +8,42 @@ GET /v1/state → Snapshot。读取一台设备的汇总数据，组织图和成
 
 ```
 Snapshot { deviceId:String, name:String, version:String, protocolVersion:Int, updatedAt:Int, urls:[String]?,
-           harnesses:[Harness], projects:[Project], tasks:[Task], usage:[Usage], teamVersion:Int?, remote:Remote? }
+           harnesses:[Harness], projects:[Project], tasks:[Task], usage:[Usage], teamVersion:Int?, gitVersion:Int?, remote:Remote? }
 Remote {enabled:Bool, status:String, provisioned:Bool?, autoDisabled:Bool?, transportVersion:Int?, lastError:String?}
 Harness { id:String, name:String, version:String, auth:String, models:[Model], efforts:[String], canRun:Bool, reason:String }
 Model { id:String, efforts:[String] }
-Project { id:String, name:String, path:String, harnesses:[String], updatedAt:Int, config:Config? }
+Project { id:String, name:String, path:String, harnesses:[String], updatedAt:Int, config:Config?, gitRepository:String? }
 Config { lead:Binding, supervisors:[Binding], executors:[Binding], scout:Binding, minutes:Int, schedule:Schedule,
-         coLeads:[Binding]?, additionalScouts:[Binding]?, acceptors:[Binding]? }
+         coLeads:[Binding]?, additionalScouts:[Binding]?, acceptors:[Binding]?, interpreter:Binding?, gitDelivery:GitPolicy? }
+GitPolicy { repository:String, mode:String }
 Schedule { unit:String, every:Int }
 Binding { harness:String, model:String, effort:String, title:String?, instructions:String? }
 Task { id:String, projectId:String, goal:String, phase:String, plan:String, report:String, revision:Int, updatedAt:Int, createdAt:Int, round:Int,
-       activity:Activity?, tokens:Int?, tokenBreakdown:[TaskTokenUsage]? }
+       activity:Activity?, tokens:Int?, tokenBreakdown:[TaskTokenUsage]?, delivery:GitDelivery?, brief:Brief?, reviewPass:Int? }
+Brief { stage:String, headline:String, tradeoff:String, risk:String, passes:Int }
+GitDelivery {repository:String, mode:String, status:String?, branch:String?, base:String?, commit:String?,
+             pushed:String?, pr:Int?, merged:String?, title:String?, files:Int?, paths:[String]?, checks:Int?,
+             additions:Int?, deletions:Int?, passed:Bool?, error:String?, retry:String?, workspace:String?}
 Activity {role:String, number:Int, count:Int, title:String, harness:String, step:String, round:Int, startedAt:Int, nickname:String?, assignedNumber:Int?}
 TaskTokenUsage {role:String, number:Int, harness:String, model:String, tokens:Int, calls:Int, nickname:String?}
 Usage { harness:String, label:String, usedPercent:Double?, resetsAt:Int?, tokens:Int?, cost:Double?, detail:String }
 ```
 
-harness 为 codex、claude 或 agy，model 或 effort 空字符串为跟随本机默认。可选择本机已有模型，兼容自定义 API 别名。minutes 1–1440，unit 为 off、hour、day、week 或 month，every 1–99。usage 用量为 0–100 已用百分比，cost 为美元。phase 为 research、planning、awaiting_plan、executing、verifying、awaiting_result、completed、cancelled、failed。相同项目只允许一个未结任务。
+harness 为 codex、claude 或 agy，model 或 effort 空字符串为跟随本机默认。可选择本机已有模型，兼容自定义 API 别名。minutes 1–1440，unit 为 off、hour、day、week 或 month，every 1–99。usage 用量为 0–100 已用百分比，cost 为美元。phase 为 research、planning、awaiting_plan、executing、verifying、awaiting_result、delivering、merging、delivery_failed、internal_hold、completed、cancelled、failed。相同项目只允许一个未结任务。
 
-teamVersion 为 2 时，lead、scout 各为首位，coLeads 和 additionalScouts 各 0–31 人。executors 和 supervisors 各 1–32 人，acceptors 为 0–32 人，空数组沿用监督人验收。保存时显式提交三个新数组。title 最长 40 个 Unicode 码点，instructions 最长 1000 个。未声明支持新版团队时，手机保留旧格式与 1–8 名执行、1–4 名监督的限制。配置写入上限 2 MiB。
+teamVersion 从 3 起支持单个 interpreter。省略时 Windows 为新任务和新轮次复制负责人绑定中的工具、模型、强度。旧手机不能覆盖已保存的翻译员配置。成员明细的可选 costume 为非负整数，低四位表示形象，12–15 回退到岗位动物，其他位区分配色和符号。昵称仅用于展示，旧任务中的系统接替标识会在读取时同步映射。
+
+reviewPass 为当前内审次数。brief 按任务和轮次独立保存，stage 为 plan 或 result，只在相符阶段返回，不能触发决策。internal_hold 不进入待办决策计数，只允许 cancel 或带意见的 revise。ax_decisions 附表不改变核心库版本。
+
+teamVersion 为 2 及以上时，lead、scout 各为首位，coLeads 和 additionalScouts 各 0–31 人。executors 和 supervisors 各 1–32 人，acceptors 为 0–32 人，空数组沿用监督人验收。保存时显式提交三个新数组。title 最长 40 个 Unicode 码点，instructions 最长 1000 个。未声明支持新版团队时，手机保留旧格式与 1–8 名执行、1–4 名监督的限制。配置写入上限 2 MiB。
 
 activity 仅在成员调用期间出现，序号从 1 开始。任务 tokens 与 tokenBreakdown 只包含工具实际返回的用量，跨轮累计，未上报的旧任务不补零。成员进度和用量变化不会改变审批 revision。
+
+### Git 交付
+
+`gitVersion=1` 时，团队配置支持 `gitDelivery`。repository 必须与主机发现的 gitRepository 一致。mode 按交付范围取 commit、push、pr 或 merge。显式 null 表示停用。旧客户端遗漏字段时不可覆盖已启用的策略。任务初次创建后锁定策略。未启用的项目沿用原协议。
+
+交付任务沿用带 revision 的决策请求。awaiting_plan 仅由 approveGit 批准。全部通过后进入 delivering。完成后返回 awaiting_result，按策略使用 acceptGit 或 mergeGit。mergeGit 使任务进入 merging，核实 GitHub 合并结果后进入 completed。无变化时用 acceptGit。未通过的成果仅可 revise 或 cancel。交付失败时进入 delivery_failed，retryGit 仅重试数据库中记录的 delivering 或 merging，不重新调用模型。远端操作进行中不接受第二个决定。详见[操作与恢复](git-delivery.md)。
 
 ### 成员明细
 

@@ -6,6 +6,7 @@ struct AgentMascot: View {
     let number: Int
     let state: String
     let step: String
+    var costume: Int? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var phase
@@ -34,8 +35,180 @@ struct AgentMascot: View {
             context.scaleBy(x: side / 120, y: side / 120)
             let actor = Animal(role: role, number: number)
             let pose = Pose(state: state, date: date, number: number)
-            Portrait(animal: actor, pose: pose, job: Job(actor, step: step)).paint(Pen(context))
+            if let costume, costume >= 0, let style = Costume(rawValue: costume % 16) {
+                Companion(style: style, variant: costume / 16, pose: pose, step: step).paint(Pen(context))
+            } else {
+                Portrait(animal: actor, pose: pose, job: Job(actor, step: step)).paint(Pen(context))
+            }
         }
+    }
+}
+
+
+// The ID describes an original costume, independent of the text alias or model.
+// Stable slot numbers allow the service to add families without breaking older apps.
+enum Costume: Int, CaseIterable {
+    case pilot, rover, element, letter, orbit, detective, DJ, prism, wisp, console, ember, magnet
+}
+
+private struct Companion {
+    let style: Costume
+    let variant: Int
+    let pose: Pose
+    let step: String
+
+    private let ink = 0x26304F
+    private let light = 0xFFF8DF
+    private let aqua = 0x80FAE6
+    private var colors: (Int, Int) {
+        let palette = [(0x8AE5FF, 0x377EDD), (0xFFA58C, 0xDF4762), (0xACF7C3, 0x28A997),
+                       (0xDBC0FF, 0x815DE0), (0xFFE588, 0xF3843D), (0xF5B8F6, 0xC05FC9)]
+        return palette[(style.rawValue + variant % palette.count) % palette.count]
+    }
+
+    func paint(_ p: Pen) {
+        let (hi, lo) = colors
+        p.faded(0.14).oval(60, 111, 86, 11, ink)
+        let body = p.shift(0, pose.beat * 2)
+        for side in [p, p.mirror] {
+            side.box(31, 95, 22, 17, 8, hi, lo, ink, 2)
+            side.stroke(join((35,106),(46,106)), light, 2.5)
+        }
+        body.box(31, 64, 58, 41, 18, hi, lo, ink, 2.5)
+        body.box(40, 77, 40, 22, 8, light, 0xFFD1A4, ink)
+        let head = body.turn(pose.tilt, at: 60, 65)
+        helmet(head, hi, lo)
+        eyes(head)
+        let board = body.turn(-pose.beat * 3, at: 60, 88)
+        board.box(35, 79, 50, 24, 7, 0x475379, ink, ink, 2)
+        if style == .element || style == .letter {
+            let glyph = style == .element
+                ? ["He", "Li", "Ne", "Fe", "Au", "Xe", "Ti", "Ar"][variant % 8]
+                : String(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")[variant % 26])
+            let label = Text(verbatim: glyph).font(.system(size: 18, weight: .black, design: .rounded))
+                .foregroundColor(pigment(light))
+            board.c.draw(label, at: CGPoint(x: 60, y: 91))
+        } else if step == "verify" || step == "review" || pose.happy {
+            board.stroke(join((50,90),(57,96),(70,85)), aqua, 4)
+        } else if style == .console || step == "execute" {
+            board.stroke(join((47,86),(53,91),(47,96)), aqua, 3)
+            board.stroke(join((59,96),(68 + pose.beat * 5,96)), light, 3)
+        } else {
+            for i in 0..<5 {
+                let x = 46 + CGFloat(i) * 7
+                let amplitude = 2 + abs(sin(CGFloat(i) * 1.2 + pose.phase)) * 5
+                board.stroke(join((x,91-amplitude),(x,91+amplitude)), aqua, 3)
+            }
+        }
+        for side in [board, board.mirror] {
+            side.oval(29, 91, 19, 17, light, hi, ink, 2.2)
+            side.faded(0.8).oval(27, 88, 7, 4, 0xFFFFFF)
+        }
+        if pose.happy { p.star(105, 18, 8) }
+        if pose.worried { p.oval(104, 60, 8, 11, 0xC8FDFF, 0x40BCEA, ink) }
+    }
+
+    private func helmet(_ h: Pen, _ hi: Int, _ lo: Int) {
+        switch style {
+        case .pilot:
+            for side in [h, h.mirror] {
+                side.fill(join((10,13),(38,24),(36,52),(15,48)), light, hi, ink, 2.2)
+                side.fill(join((7,37),(25,44),(25,71),(10,61)), hi, lo, ink, 2.2)
+            }
+            h.fill(join((24,30),(42,14),(78,14),(96,30),(97,61),(79,75),(41,75),(23,61)),
+                   light, hi, ink, 2.6)
+            h.fill(join((44,15),(50,8),(70,8),(76,15),(67,31),(53,31)), hi, lo, ink)
+            h.box(55, 13, 10, 11, 3, aqua, nil, ink)
+        case .rover, .console:
+            let tip = CGFloat(71) + pose.beat * 6
+            h.stroke(join((60,29),(tip,10)), ink, 4)
+            h.oval(tip, 10, 13, 13, light, lo, ink, 2)
+            for side in [h,h.mirror] {
+                side.box(8, 36, 19, 28, 7, light, hi, ink, 2.5)
+                side.stroke(join((14,45),(14,55)), ink, 3)
+            }
+            h.box(18, 20, 84, 55, style == .rover ? 26 : 10, hi, lo, ink, 2.6)
+            if style == .console {
+                for i in 0..<3 { h.oval(32 + CGFloat(i)*8, 27, 5, 5, [0xFF5867,light,aqua][i]) }
+            } else { h.box(47, 24, 26, 5, 2.5, light) }
+        case .element:
+            h.fill(sweep(48,14,(48,39,13,41,21,63),(28,82,92,82,99,63),
+                         (107,41,72,39,72,14)), 0xEDFCFF, hi, ink, 2.5)
+            h.box(42, 10, 36, 11, 5, light, lo, ink, 2)
+            h.oval(40, 24 - pose.beat * 5, 8, 8, aqua, nil, ink)
+            h.oval(30, 13 - pose.beat * 4, 5, 5, light, nil, ink)
+        case .letter:
+            h.box(16, 20, 88, 55, 15, hi, lo, ink, 2.6)
+            h.fill(join((24,23),(34,6),(51,19),(65,8),(79,22)), light, hi, ink, 2)
+            h.stroke(join((30,28),(82,28)), light, 3)
+        case .orbit:
+            let ring = h.turn(-21 + pose.beat * 6, at: 60, 46)
+            ring.oval(60, 46, 113, 26, 0xFFC277, nil, ink, 2)
+            h.oval(60, 43, 76, 67, hi, lo, ink, 2.6)
+            h.stroke(sweep(40,25,(44,19,58,16,65,18)), light, 4)
+            ring.stroke(sweep(5,46,(10,63,110,63,115,46)), ink, 7)
+            ring.stroke(sweep(5,46,(10,63,110,63,115,46)), light, 4)
+            ring.oval(108, 40, 13, 13, aqua, lo, ink, 2)
+        case .detective:
+            h.oval(60, 47, 79, 59, light, hi, ink, 2.6)
+            h.fill(join((27,31),(35,8),(57,13),(79,7),(93,31)), 0x626B89, ink, ink, 2)
+            h.box(28, 20, 63, 9, 4, hi, lo, ink)
+            h.box(10, 27, 100, 9, 4, 0x586784, ink, ink)
+            h.star(76, 21, 6)
+        case .DJ:
+            h.stroke(sweep(19,52,(10,-5,110,-5,101,52)), ink, 11)
+            h.stroke(sweep(19,52,(10,-5,110,-5,101,52)), hi, 6)
+            h.oval(60, 46, 77, 62, light, hi, ink, 2.4)
+            for side in [h,h.mirror] {
+                side.box(10, 35, 18, 32, 8, hi, lo, ink, 2.5)
+                side.stroke(join((17,46),(17,56)), light, 3)
+            }
+            h.stroke(join((62,29),(62,19),(71,22)), ink, 3)
+            h.oval(58, 29, 10, 7, ink)
+        case .prism:
+            h.fill(join((15,37),(37,13),(79,13),(105,37),(83,71),(60,79),(36,72)), hi, lo, ink, 2.5)
+            h.fill(join((37,14),(53,35),(16,37)), light)
+            h.fill(join((43,14),(77,14),(60,33)), 0xFFFFFF, hi)
+            h.fill(join((80,15),(102,36),(70,33)), 0x88F5EC)
+        case .wisp, .ember:
+            if style == .wisp {
+                for side in [h,h.mirror] {
+                    let wing = side.turn(pose.beat * 12, at: 28, 59)
+                    wing.fill(sweep(30,65,(2,57,0,42,10,31),(16,44,30,38,30,65)), light, hi, ink)
+                }
+                h.oval(60, 47, 75, 61, light, hi, ink, 2.4)
+                h.oval(60, 10, 45, 12, 0xFFDE63, nil, ink)
+                h.oval(60, 10, 30, 5, light, nil, ink)
+            } else {
+                h.fill(sweep(75,6,(67,23,108,25,96,59),(87,86,30,82,21,59),
+                             (12,40,34,36,27,19),(39,20,39,25,45,28),(44,15,61,4,75,6)),
+                       0xFFE06B, 0xEC5367, ink, 2.5)
+                h.fill(sweep(61,14,(48,23,66,23,51,32),(72,31,63,22,61,14)), light)
+            }
+        case .magnet:
+            h.oval(60, 48, 76, 59, hi, lo, ink, 2.4)
+            for side in [h,h.mirror] {
+                side.stroke(sweep(47,25,(29,25,21,17,22,8)), ink, 16)
+                side.stroke(sweep(47,25,(29,25,21,17,22,8)), 0xFF655A, 11)
+                side.box(15, 4, 14, 10, 3, light, nil, ink)
+                side.star(9, 42 + pose.beat * 6, 6)
+            }
+        }
+    }
+
+    private func eyes(_ h: Pen) {
+        h.box(30, 36, 60, 29, 14.5, 0x384163, 0x18203D, ink, 2)
+        for side in [h, h.mirror] {
+            if pose.happy || pose.sleepy {
+                let arc: CGFloat = pose.sleepy ? 6 : -8
+                side.stroke(sweep(39,51,(42,51+arc,48,51+arc,51,51)), aqua, 3.7)
+            } else {
+                side.oval(45, 50, 8, max(2,14*pose.blink), aqua)
+                if pose.worried { side.stroke(join((38,45),(48,40)), light, 2.4) }
+            }
+            side.oval(36, 57, 6, 3, 0xFC8EA3)
+        }
+        h.stroke(sweep(56,54,(58,57,62,57,64,54)), light, 1.8)
     }
 }
 
@@ -46,7 +219,7 @@ private enum Animal {
         switch role {
         case "lead": self = .lion
         case "supervisor": self = .owl
-        case "scout": self = .fox
+        case "scout", "interpreter": self = .fox
         case "acceptor": self = .panda
         default: self = number.isMultiple(of: 2) ? .pony : .calf
         }

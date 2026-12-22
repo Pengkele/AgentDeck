@@ -1,10 +1,10 @@
 """Bounded, same-role coverage for an approved roster. No raw CLI output here."""
 
-from .nicknames import nickname
+from .nicknames import legacy_nickname, nickname
 
 
 ROLES = {"lead": "负责人", "scout": "调研员", "supervisor": "监督人",
-         "executor": "执行人", "acceptor": "验收员"}
+         "executor": "执行人", "acceptor": "验收员", "interpreter": "翻译员"}
 REASONS = {"quota": "额度或频率受限", "connection": "连接失败"}
 
 
@@ -76,6 +76,30 @@ class Rotation:
 
     def name(self, role, n):
         return nickname(self.key[0], role, n)[0]
+
+    def relabel(self, text):
+        # Only translate system-generated suffixes with an exact v1 seat match.
+        body, marker, suffix = text.rpartition("\n\n同岗位接替\n")
+        if not marker or not self.unavailable:
+            return text
+        replacements = {}
+        for role, seat in self.unavailable:
+            if role == "interpreter":
+                continue
+            old = legacy_nickname(self.key[0], role, seat)[0]
+            if f"{ROLES[role]} {seat} · {old}" not in suffix:
+                continue
+            replacements[old] = self.name(role, seat)
+            for (r, n, _), actor in self.coverage.items():
+                if r == role and n == seat:
+                    previous = legacy_nickname(self.key[0], role, actor)[0]
+                    replacements[previous] = self.name(role, actor)
+                    body = body.replace(f" · 由{previous}接替\n", f" · 由{self.name(role, actor)}接替\n")
+        if replacements:
+            import re
+            suffix = re.sub("|".join(map(re.escape, sorted(replacements, key=len, reverse=True))),
+                            lambda m: replacements[m[0]], suffix)
+        return body + marker + suffix
 
     def summary(self):
         # Distinguish actual people from covered duties, including multiple
