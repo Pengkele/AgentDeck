@@ -13,7 +13,7 @@ import time
 
 from aiohttp import web
 
-from . import PROTOCOL, __version__, discovery, harness, network, updates, usage, windows
+from . import PROTOCOL, __version__, discovery, git_host, harness, network, updates, usage, windows
 from .availability import Unavailable
 from .engine import Engine
 from .harness_discovery import valid_effort, valid_model
@@ -65,8 +65,10 @@ def validate_team(config, tools, previous=None):
                 raise ValueError("该模型不支持所选思考强度")
 
     required = {"lead", "scout", "supervisors", "executors", "schedule", "minutes"}
-    if not required <= config.keys() or config.keys() - required - EXTRA_GROUPS:
+    if not required <= config.keys() or config.keys() - required - EXTRA_GROUPS - {"gitDelivery"}:
         raise ValueError("配置不完整")
+    if previous and previous.get("gitDelivery") and "gitDelivery" not in config:
+        raise ValueError("请升级 iPhone 应用后再编辑，以保留 Git 交付设置")
     if previous and not EXTRA_GROUPS <= config.keys():
         members = [previous["lead"], previous["scout"], *previous["supervisors"], *previous["executors"]]
         if (any(previous.get(key) and key not in config for key in EXTRA_GROUPS) or
@@ -112,6 +114,11 @@ class Service:
                     logging.warning("Probe %d failed (%s)", index, type(result).__name__)
                     continue
                 if index == 0:
+                    def find_repositories():
+                        for item in result:
+                            if name := git_host.repository(item["path"]):
+                                item["gitRepository"] = name
+                    await asyncio.to_thread(find_repositories)
                     self.projects = {item["id"]: item for item in result}
                 elif index == 1:
                     self.tools = {item["id"]: item for item in result}
@@ -136,7 +143,7 @@ class Service:
         return dict(
             deviceId=self.identity.device_id, name=self.identity.name, version=__version__,
             protocolVersion=PROTOCOL, updatedAt=int(time.time()), urls=self.urls,
-            teamVersion=2, remote=self.remote.state(),
+            teamVersion=2, gitVersion=1, remote=self.remote.state(),
             harnesses=list(self.tools.values()), tasks=tasks, usage=self.usage + self.engine.usage(),
             projects=[dict(item, config=self.engine.config(key)) for key, item in self.projects.items()],
         )
@@ -154,7 +161,7 @@ class Service:
 
     async def execute(self, *, project_id, cwd, **kwargs):
         try:
-            if self.project(project_id) != Path(cwd):
+            if self.project(project_id) != Path(cwd) and not self.engine.managed_workspace(project_id, cwd):
                 raise KeyError()
         except KeyError:
             raise RuntimeError("项目已移动、被替换或不再可用，请在手机上重新选择") from None
@@ -272,6 +279,8 @@ class Service:
             cwd = str(self.project(pid))
             if request.method == "PUT":
                 validate_team(args, self.tools, self.engine.config(pid))
+                if args.get("gitDelivery") is None:
+                    args.pop("gitDelivery", None)
                 self.engine.save_config(pid, cwd, args)
             else:
                 if self.engine.config(pid) is None:

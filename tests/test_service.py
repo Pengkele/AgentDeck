@@ -120,6 +120,22 @@ async def wait_for_stage(host, phase):
             await asyncio.sleep(.01)
 
 
+async def test_git_configuration_over_paired_tls(phone):
+    host, request, pid, root, calls = phone
+    (root / ".git").mkdir()
+    (root / ".git/config").write_text('[remote "origin"]\nurl = https://github.com/example/agent.git\n')
+    options = dict(mode="merge", repository="example/agent")
+    target = f"projects/{pid}/config"
+    await request("PUT", target, 400, json=dict(CONFIG, gitDelivery=dict(options, repository="other/repo")))
+    await request("PUT", target, 400, json=dict(CONFIG, gitDelivery=dict(options, command="push")))
+    await request("PUT", target, json=dict(CONFIG, gitDelivery=options))
+    state = await request("GET", "state")
+    assert state["gitVersion"] == 1 and state["projects"][0]["config"]["gitDelivery"] == options
+    await request("PUT", target, 400, json=CONFIG)
+    await request("PUT", target, json=dict(CONFIG, gitDelivery=None))
+    assert host.engine.config(pid) == CONFIG and not calls
+
+
 async def test_real_tls_to_decision_and_feedback(phone):
     host, request, pid, root, calls = phone
     config = f"projects/{pid}/config"

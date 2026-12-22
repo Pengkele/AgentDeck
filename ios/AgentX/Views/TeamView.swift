@@ -70,6 +70,10 @@ private struct TeamEditor: View {
     private var extended: Bool { (state.teamVersion ?? 1) >= 2 }
     private var canSave: Bool {
         guard !busy, store.canWrite, validDuration, project.config == original else { return false }
+        if let git = config.gitDelivery {
+            guard (state.gitVersion ?? 0) >= 1, git.repository == project.gitRepository,
+                  GitPolicy.modes.contains(git.mode) else { return false }
+        }
         for stage in TeamStage.allCases {
             let members = config[stage]
             guard (stage == .acceptor || !members.isEmpty),
@@ -102,6 +106,9 @@ private struct TeamEditor: View {
             }
             members
                 .listRowBackground(AXPalette.panel)
+            if (state.gitVersion ?? 0) >= 1 {
+                deliverySettings.listRowBackground(AXPalette.panel)
+            }
             Section("运行时限") {
                 HStack {
                     Text("每轮")
@@ -178,7 +185,46 @@ private struct TeamEditor: View {
         } footer: {
             if !extended { Text("升级 Windows 服务后可设置独立验收和自定义岗位。") }
             if state.tasks.contains(where: { $0.projectId == project.id && !$0.closed }) {
-                Text("变更将在下一轮生效。")
+                Text("分工变更将在下一轮生效，Git 设置仅用于新任务。")
+            }
+        }
+    }
+
+    private var deliverySettings: some View {
+        Section {
+            if let repo = project.gitRepository {
+                Toggle("自动交付", isOn: Binding(
+                    get: { config.gitDelivery != nil },
+                    set: { enabled in
+                        config.gitDelivery = enabled ? GitPolicy(repository: repo, mode: "merge") : nil
+                    }
+                ))
+                if let git = config.gitDelivery {
+                    if git.repository != repo {
+                        Text("仓库地址已改变，请关闭后重新开启。").foregroundStyle(AXPalette.caution)
+                    } else {
+                        Picker("交付到", selection: Binding(
+                            get: { config.gitDelivery?.mode ?? "merge" },
+                            set: { config.gitDelivery = GitPolicy(repository: repo, mode: $0) }
+                        )) {
+                            ForEach(GitPolicy.modes, id: \.self) { mode in
+                                Text(GitPolicy.title(mode)).tag(mode)
+                            }
+                        }
+                        Text(verbatim: repo + " · dev").font(.footnote).foregroundStyle(AXPalette.muted)
+                    }
+                }
+            } else if config.gitDelivery != nil {
+                Button("原仓库已不可用，关闭交付") { config.gitDelivery = nil }
+            } else {
+                Text("需要 GitHub HTTPS 格式的 origin。")
+                    .font(.footnote).foregroundStyle(AXPalette.muted)
+            }
+        } header: {
+            Text("Git 交付").textCase(nil)
+        } footer: {
+            if config.gitDelivery != nil {
+                Text("从远端 dev 创建独立副本，全部检查通过后交付。保留原目录，不自动发布。")
             }
         }
     }

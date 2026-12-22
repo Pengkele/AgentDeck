@@ -47,6 +47,8 @@ final class AgentAlerts: NSObject, UNUserNotificationCenterDelegate {
             switch task.phase {
             case "awaiting_plan": content.title = "有新方案待审核"
             case "awaiting_result": content.title = "任务完成，等待验收"
+            case "delivery_failed": content.title = "Git 交付需要处理"
+            case "completed" where task.delivery?.status == "merged": content.title = "已合并到 dev"
             case "failed": content.title = "任务需要处理"
             default: continue
             }

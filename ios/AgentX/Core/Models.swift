@@ -15,6 +15,7 @@ struct Snapshot: Codable, Hashable, Sendable {
     var urls: [String]? = nil
     var teamVersion: Int? = nil
     var remote: RemoteState? = nil
+    var gitVersion: Int? = nil
 }
 
 struct RemoteState: Codable, Hashable, Sendable {
@@ -66,6 +67,7 @@ struct Project: Codable, Hashable, Identifiable, Sendable {
     var harnesses: [String]
     var updatedAt: Int
     var config: Config?
+    var gitRepository: String? = nil
 }
 
 struct Config: Codable, Hashable, Sendable {
@@ -78,17 +80,30 @@ struct Config: Codable, Hashable, Sendable {
     var coLeads: [RoleBinding]? = nil
     var additionalScouts: [RoleBinding]? = nil
     var acceptors: [RoleBinding]? = nil
+    var gitDelivery: GitPolicy? = nil
 
     // Windows 2.0 accepts exactly the original six team keys and three role
     // keys. Empty extension fields are harmless, but never drop an actual
     // responsibility or team member because a host was rolled back.
-    func encoded(for teamVersion: Int?) throws -> Data {
+    func encoded(for teamVersion: Int?, gitVersion: Int? = nil) throws -> Data {
+        if gitDelivery != nil && ((gitVersion ?? 0) < 1 || (teamVersion ?? 1) < 2) {
+            throw AgentError.message("请先升级 Windows 服务，再设置 Git 交付。")
+        }
         if (teamVersion ?? 1) >= 2 {
             var team = self
             team.coLeads = coLeads ?? []
             team.additionalScouts = additionalScouts ?? []
             team.acceptors = acceptors ?? []
-            return try JSONEncoder().encode(team)
+            let data = try JSONEncoder().encode(team)
+            if (gitVersion ?? 0) >= 1 && gitDelivery == nil {
+                // Distinguish an explicit opt-out from an older client which
+                // does not understand the project policy and omits the key.
+                guard var value = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { throw AgentError.invalidResponse }
+                value["gitDelivery"] = NSNull()
+                return try JSONSerialization.data(withJSONObject: value)
+            }
+            return data
         }
         let legacyMembers = [lead, scout] + supervisors + executors
         let extended = [coLeads, additionalScouts, acceptors].contains { $0?.isEmpty == false }
@@ -136,6 +151,7 @@ struct WorkItem: Codable, Hashable, Identifiable, Sendable {
     var activity: TaskActivity? = nil
     var tokens: Int? = nil
     var tokenBreakdown: [TaskTokenUsage]? = nil
+    var delivery: GitDelivery? = nil
 }
 
 struct TaskTokenUsage: Codable, Hashable, Sendable {

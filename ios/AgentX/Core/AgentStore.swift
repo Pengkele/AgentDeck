@@ -713,7 +713,7 @@ final class AgentStore: ObservableObject {
     func save(_ config: Config, projectID: String) async throws {
         let id = try projectDevice(projectID)
         try await change(id, path: "/v1/projects/\(projectID)/config", method: "PUT",
-                         body: config.encoded(for: snapshots[id]?.teamVersion))
+                         body: config.encoded(for: snapshots[id]?.teamVersion, gitVersion: snapshots[id]?.gitVersion))
     }
 
     func create(goal: String, projectID: String) async throws {

@@ -115,6 +115,12 @@ def prompt(step, **data):
     if "reviewDuties" in data:
         takeover += ("reviewDuties 是各项验收职责，reviewers 是实际核验成员。"
                      "同一成员接替多项职责时，不得称为多名独立核验人。")
+    if "gitDelivery" in data:
+        takeover += ("gitDelivery 是服务声明的交付范围。仅在当前隔离副本内工作。"
+                     "提交、分支、推送、PR 和合并由 Windows 服务负责，禁止代理修改 Git 元数据或执行这些操作。")
+        if step == "report":
+            takeover += ("请在 JSON 增加 commitTitle 字段，写一条适合公开的简短提交标题，"
+                         "不超过 80 字，描述实际修改，不含任务原文、凭据、路径、链接或个人信息。")
     return (
         f"AgentX · {step}\n你是{seat}。{permissions}{focus}"
         f"number 为本次分工在该岗位中的序号，team 为成员分工摘要。结合 title 和 instructions 完成本阶段职责。{takeover}"
@@ -216,6 +222,8 @@ def parse(step, raw, count=0):
                 raise InvalidReply("验收证据编号或结论不完整")
         return items
     result = {"text": _text(data.get("text"), 4000 if step == "report" else 2400)}
+    if step == "report" and isinstance(data.get("commitTitle"), str):
+        result["commitTitle"] = data["commitTitle"]
     if step != "report":
         action = data.get("action")
         if not isinstance(action, str) or action not in _ACTIONS[step]:

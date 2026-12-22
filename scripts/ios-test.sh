@@ -93,7 +93,7 @@ xcrun simctl install "$device" "$app"
 echo "Starting screen capture at $(date -u)"
 for color in light dark; do
   xcrun simctl ui "$device" appearance "$color"
-  for screen in inbox review organization members mascots projects team usage devices scan connection voice; do
+  for screen in inbox review delivery organization members mascots projects team usage devices scan connection voice; do
     xcrun simctl launch --terminate-running-process "$device" com.pengkele.agentdeck.native \
       -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN -AgentXPreview -Screen "$screen"
     # Cold launch may return before SwiftUI has drawn the first frame.
