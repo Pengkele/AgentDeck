@@ -18,7 +18,7 @@ from .availability import Unavailable
 from .engine import Engine
 from .harness_discovery import valid_effort, valid_model
 from .identity import Identity
-from .nicknames import nickname
+from .nicknames import costume, nickname
 from .remote import Remote
 
 
@@ -65,7 +65,7 @@ def validate_team(config, tools, previous=None):
                 raise ValueError("该模型不支持所选思考强度")
 
     required = {"lead", "scout", "supervisors", "executors", "schedule", "minutes"}
-    if not required <= config.keys() or config.keys() - required - EXTRA_GROUPS - {"gitDelivery"}:
+    if not required <= config.keys() or config.keys() - required - EXTRA_GROUPS - {"gitDelivery", "interpreter"}:
         raise ValueError("配置不完整")
     if previous and previous.get("gitDelivery") and "gitDelivery" not in config:
         raise ValueError("请升级 iPhone 应用后再编辑，以保留 Git 交付设置")
@@ -74,6 +74,10 @@ def validate_team(config, tools, previous=None):
         if (any(previous.get(key) and key not in config for key in EXTRA_GROUPS) or
                 any(m.get("title") or m.get("instructions") for m in members)):
             raise ValueError("请更新 iPhone 应用后再编辑，以保留现有成员和职责")
+    if previous and previous.get("interpreter") and "interpreter" not in config:
+        raise ValueError("请升级 iPhone 应用后再编辑，以保留翻译员设置")
+    if "interpreter" in config:
+        check(config["interpreter"])
     check(config["lead"])
     check(config["scout"])
     for role in ("supervisors", "executors", *EXTRA_GROUPS):
@@ -90,7 +94,7 @@ class Service:
         self.identity = Identity(directory, show_pair)
         self.remote = Remote(directory, self.identity)
         self.runner = runner or harness.run
-        self.engine = Engine(directory / "work.sqlite3", self.execute)
+        self.engine = Engine(directory / "work.sqlite3", self.execute, mobile_workflow=True)
         self.projects = {}
         self.tools = {}
         self.urls = []
@@ -143,7 +147,7 @@ class Service:
         return dict(
             deviceId=self.identity.device_id, name=self.identity.name, version=__version__,
             protocolVersion=PROTOCOL, updatedAt=int(time.time()), urls=self.urls,
-            teamVersion=2, gitVersion=1, remote=self.remote.state(),
+            teamVersion=3, gitVersion=1, remote=self.remote.state(),
             harnesses=list(self.tools.values()), tasks=tasks, usage=self.usage + self.engine.usage(),
             projects=[dict(item, config=self.engine.config(key)) for key, item in self.projects.items()],
         )
@@ -247,7 +251,7 @@ class Service:
 
     async def team(self, request):
         # Fetch the frozen roster only while a task is in view. Never attach up
-        # to 160 member records per task to the normal cellular heartbeat.
+        # to 161 member records per task to the normal cellular heartbeat.
         task_id = request.match_info["task"]
         if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", task_id):
             return error("任务不存在", 404)
@@ -256,6 +260,7 @@ class Service:
         except (KeyError, ValueError):
             return error("任务不存在", 404)
         for member in data["members"]:
+            member["costume"] = costume(task_id, member["role"], member["number"])
             member["nickname"], member["nameCategory"] = nickname(
                 task_id, member["role"], member["number"]
             )

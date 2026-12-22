@@ -106,7 +106,7 @@ def _agy_args(role: str) -> list[str]:
 
 
 def _command(harness: str, role: str, cwd: Path, model: str, effort: str) -> list[str]:
-    if harness not in NAMES or role not in ("lead", "supervisor", "acceptor", "scout", "executor"):
+    if harness not in NAMES or role not in ("lead", "supervisor", "acceptor", "scout", "executor", "interpreter"):
         raise RuntimeError("未知的角色或命令行工具")
     if (model != "" and not valid_model(model)) or (effort != "" and not valid_effort(effort)):
         raise RuntimeError("模型或思考强度格式不正确")

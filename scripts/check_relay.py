@@ -60,6 +60,7 @@ async def run_check(root: Path, *, direct=False, handoff=False):
             "review": dict(action="approve", text="ok"),
             "execute": dict(action="done", text="ok"),
             "verify": dict(results=["PASS 1 sample"]),
+            "interpret": dict(headline="示例任务", tradeoff="只修改测试文件", risk="仅验证本机示例"),
             "report": dict(text="finished")
         }
         return dict(text=json.dumps(replies[step]), tokens=52)
@@ -149,7 +150,7 @@ async def run_check(root: Path, *, direct=False, handoff=False):
             base = f"tasks/{task['id']}/"
             team = await call("GET", base + "team")
             names = {(m["role"], m["number"]): m["nickname"] for m in team["members"]}
-            assert len(set(names.values())) == len(names) == 8
+            assert len(set(names.values())) == len(names) == 9
             await call("POST", base + "decision", dict(action="approve", revision=task["revision"]))
             active = (await call("GET", "state"))["tasks"][0]["activity"]
             live = await call("GET", base + "team")
@@ -162,7 +163,7 @@ async def run_check(root: Path, *, direct=False, handoff=False):
             resume.set()
             await asyncio.sleep(0.5)
             task = (await call("GET", "state"))["tasks"][0]
-            assert task["phase"] == "awaiting_result" and task["tokens"] == 52 * 8
+            assert task["phase"] == "awaiting_result" and task["tokens"] == 52 * 10
             if handoff:
                 assert attempts == [(1, 1), (1, 2), (2, 2)] and "同岗位接替" in task["report"]
             assert all(t["nickname"] == names[t["role"], t["number"]] for t in task["tokenBreakdown"])

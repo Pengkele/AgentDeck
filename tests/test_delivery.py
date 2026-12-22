@@ -70,6 +70,7 @@ class Lab:
             "execute": dict(action="done", text="完成"),
             "verify": dict(results=["FAIL 1 错误" if self.fail_check else "PASS 1 通过"]),
             "rework": dict(action="stop", text="暂停"),
+            "interpret": dict(headline="示例任务", tradeoff="只修改测试文件", risk="仅验证本机示例"),
             "report": dict(text="内部反馈", commitTitle="改进项目检索"),
         }[step])}
 
@@ -206,7 +207,7 @@ async def test_refuse_bad_delivery(lab, flag):
         assert item["delivery"]["status"] == "unchanged"
         assert lab.decide(item, "acceptGit")["phase"] == "completed"
     elif flag == "fail_check":
-        assert item["phase"] == "awaiting_result" and item["delivery"]["status"] == "blocked"
+        assert item["phase"] == "internal_hold" and item["delivery"]["status"] == "blocked"
         with pytest.raises(ValueError):
             lab.decide(item, "acceptGit")
     else:

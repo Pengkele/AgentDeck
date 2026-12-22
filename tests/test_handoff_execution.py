@@ -58,6 +58,8 @@ class Project:
             result = dict(outline="更新索引", workers=self.assignments, checks=["内容完整"])
         elif stage == "review":
             result = dict(action="approve", text="方案通过")
+        elif stage == "interpret":
+            result = dict(headline="优化索引", tradeoff="按分区更新", risk="需核对全部分区")
         elif stage == "execute":
             activity = self.host.snapshot()["tasks"][0]["activity"]
             info = SimpleNamespace(binding=binding, payload=data, activity=activity,
@@ -205,7 +207,7 @@ async def test_no_available_executor_at_rework_can_stop_and_report(project, monk
     await p.begin()
     p.approve()
     final = await p.settled()
-    assert final["phase"] == "awaiting_result" and final["report"].startswith("执行受阻")
+    assert final["phase"] == "internal_hold" and final["report"].startswith("执行受阻")
     assert len(p.runs) == 4 and [stage for stage, _ in p.events[-3:]] == ["verify", "rework", "report"]
     fix, report = [data for _, data in p.events[-2:]]
     rows = fix["executorCapabilities"]

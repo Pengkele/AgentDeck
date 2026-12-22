@@ -44,6 +44,10 @@ class Coordination:
     def context(self, step, role, number, actor, context, previous=None):
         """Build prompt kwargs (except goal) afresh for each invocation attempt."""
         duty = self._members[role][number - 1]
+        if step == "interpret":
+            # Only bounded decision material. No roster, handoff history, credentials or tool log.
+            return dict(context, role=role, number=number, team={},
+                        title=duty.get("title", ""), instructions=duty.get("instructions", ""))
         team = self._roster
         if step in _INPUTS:
             seats = self._stages[step]
@@ -53,7 +57,7 @@ class Coordination:
                         for n, member in enumerate(entries, 1)]
                 for group, entries in team.items()
             }
-            context = {key: context[key] for key in (*_INPUTS[step], "handoff") if key in context}
+            context = {key: context[key] for key in (*_INPUTS[step], "handoff", "formatRetry") if key in context}
             if focus := seats[role, number]:
                 context["focus"] = focus
             if step == "review" and previous:

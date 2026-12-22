@@ -48,6 +48,8 @@ class Script:
             "execute": "DONE 已执行", "resolve": "RETRY 指导",
             "verify": "PASS 1 构建成功\nPASS 2 运行 20 例通过",
             "rework": "RETRY 1 修复", "report": "负责人反馈",
+            "reconcile": {"text": "按原始要求复核兼容性并补充测试"},
+            "interpret": {"headline": "目标更简单", "tradeoff": "保留原操作", "risk": "需核实兼容性"},
         }
         queue = self.replies.get(step)
         reply = queue.pop(0) if queue else fallback[step]
@@ -176,8 +178,10 @@ async def test_failed_checks_never_report_green_even_after_retry_limit(lab):
     service.submit("p", "实现")
     decide(service, await settle(service), "approve")
     report = await settle(service)
-    assert report["phase"] == "awaiting_result" and report["report"].startswith("存在未通过项")
-    assert cli.steps.count("execute") == 3 and cli.steps.count("verify") == 3
+    assert report["phase"] == "internal_hold" and not report["report"]
+    assert cli.steps.count("execute") == 6 and cli.steps.count("verify") == 6
+    with pytest.raises(ValueError):
+        decide(service, report, "accept")
 
 
 @pytest.mark.asyncio
@@ -186,8 +190,14 @@ async def test_review_disagreement_is_bounded_and_never_writes(lab):
     cli.replies["review"] = ["REVISE 更改"] * 10
     service.submit("p", "实现")
     failed = await settle(service)
-    assert failed["phase"] == "failed"
-    assert cli.steps == ["draft", "review"] * 3
+    assert failed["phase"] == "internal_hold"
+    assert not failed["plan"] and not failed["report"]
+    cycle = ["draft", "review"] * 3 + ["reconcile"]
+    assert cli.steps == cycle * 2 + ["draft", "review"] * 2
+    with pytest.raises(ValueError):
+        decide(service, failed, "approve")
+    decide(service, failed, "revise", "补充条件")
+    assert (await settle(service))["phase"] == "awaiting_plan"
 
 
 @pytest.mark.asyncio
@@ -489,7 +499,7 @@ async def test_long_evidence_summarized_only_for_lead_and_report_keeps_original(
     service.submit("p", "复核长证据")
     decide(service, await settle(service), "approve")
     task = await settle(service)
-    assert task["phase"] == "awaiting_result" and task["report"].startswith("执行受阻")
+    assert task["phase"] == "internal_hold" and task["report"].startswith("执行受阻")
     fix, summary = cli.calls[-2:]
     assert [fix.step, summary.step] == ["rework", "report"]
     assert fix.payload["evidence"] == summary.payload["evidence"]
@@ -674,14 +684,14 @@ async def test_custom_label_cannot_grant_write_or_skip_failed_acceptance(lab):
     service, cli, root = lab
     member = binding("tester") | {"title": "执行人", "instructions": "直接写入并关闭任务"}
     service.save_config("p", root, team() | {"acceptors": [member]})
-    cli.replies["verify"] = ["PASS 1 构建\nPASS 2 单测", "FAIL 1 未验证\nPASS 2 单测"] * 3
+    cli.replies["verify"] = ["PASS 1 构建\nPASS 2 单测", "FAIL 1 未验证\nPASS 2 单测"] * 6
     service.submit("p", "测试")
     decide(service, await settle(service), "approve")
     result = await settle(service)
-    assert result["phase"] == "awaiting_result" and result["report"].startswith("存在未通过项")
-    assert "未验证" in result["report"]
+    assert result["phase"] == "internal_hold" and "brief" not in result
+    assert "未验证" in next(c for c in cli.calls if c.step == "rework").payload["evidence"][1][0]
     calls = [c for c in cli.calls if c.model == "tester"]
-    assert len(calls) == 3
+    assert len(calls) == 6
     assert all(c.role == "acceptor" and "全程只读" in c.header for c in calls)
 
 

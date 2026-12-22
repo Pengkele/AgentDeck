@@ -18,6 +18,7 @@ def roster(config):
         "executor": config["executors"],
         # Without dedicated acceptors a supervisor verifies once, in their own seat.
         "acceptor": config.get("acceptors", []),
+        **({"interpreter": [config["interpreter"]]} if config.get("interpreter") else {}),
     }
 
 
@@ -87,6 +88,7 @@ def begin(db, row, activity):
 
 
 _WORK = {
+    "interpret": "正在把团队结论整理成简报", "reconcile": "正在核对反复出现的分歧和可行解法",
     "survey": "正在调研项目和前沿资料", "synthesize": "正在汇总候选方向",
     "screen": "正在评估是否立案", "draft": "正在制定方案和验收标准",
     "review": "正在审核方案", "execute": "正在执行", "resolve": "正在协调执行障碍",
@@ -104,6 +106,10 @@ def _outcome(step, answer):
                 f"通过 {passed} 项，未通过 {total - passed} 项", passed, total)
     if step == "draft":
         return "done", f"已拟定 {len(answer['workers'])} 项分工、{len(answer['checks'])} 条验收标准", None, None
+    if step == "reconcile":
+        return "done", "已提出针对分歧的修正办法", None, None
+    if step == "interpret":
+        return "done", "已整理要点、取舍和风险", None, None
     if step == "report":
         return "done", "已向用户提交任务反馈", None, None
     action = answer["action"]
@@ -223,7 +229,7 @@ def snapshot(db, row, activity, usage):
                     "cancelled": ("skipped", "调用已取消"),
                     "failed": ("failed", "调用已中断"),
                 }.get(row["phase"], ("unknown", "未收到完成记录"))
-            elif state == "queued" and row["phase"] in ("completed", "cancelled", "failed", "awaiting_result"):
+            elif state == "queued" and row["phase"] in ("completed", "cancelled", "failed", "awaiting_result", "internal_hold"):
                 state, detail = "skipped", "本轮未执行后续工作"
             if state == "queued" and row["phase"] == "awaiting_plan" and role in ("executor", "acceptor"):
                 detail = "等待用户批准"

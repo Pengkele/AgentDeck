@@ -42,6 +42,8 @@ _STEPS = {
     "draft": (
         "先只读核实项目现状和前轮变更，参考用户意见和团队反馈，拟定可直接拍板的完整方案。"
         f"修订时逐项回应 objections 及其来源 objectionSources。{_MERGE}"
+        "如有 reconciliation，结合已确认的事实和历次缺口消解冲突，保留已满足的条件，逐项给出最小修正和复核依据。"
+        "不得删减用户需求、放宽验收、用投票代替验证或要求用户裁决内部争论。"
         "outline 包含问题、范围、拟改文件和方法、明确不做的事、风险与回退、工时。workers 按顺序为"
         "每名执行人各给出一项具体分工，说明依赖和测试。依据 executors 和实际权限安排构建，"
         "不要指派只可编辑文件的工具运行命令。在同一目录串行执行。checks 为逐条可检验的"
@@ -51,6 +53,9 @@ _STEPS = {
     "review": (
         "独立核实主负责人方案是否符合需求、上轮修改意见和代码现状，逐项审核分工、风险、验收条件和可行性。"
         "如有 previousObjection，复核本人上轮异议是否已解决，并重新审查整个方案。"
+        "只因需求缺失、不可执行、可证实的风险或无法验收而退回。已经解决的异议不重复提出。"
+        "不要把风格偏好、额外功能或执行阶段才有的测试结果当作方案阻塞项。"
+        "退回时必须列清原要求、可核实的缺口、最小修正和通过条件。可选建议写入同意理由。"
         '方案完整可交用户批准时返回 {"action":"approve","text":"理由"}，'
         '需要修改时返回 {"action":"revise","text":"具体异议和修改要求"}。'
     ),
@@ -74,9 +79,25 @@ _STEPS = {
     "rework": (
         "只读核实监督与验收反馈。executorCapabilities 的 worker 对应 approved.workers 中从 1 开始的冻结分工，"
         "actor 和 capability 仅预测实际成员和工具能力，以实际权限为限。只选一个可用且能力匹配的原分工编号，"
+        "对照 reconciliation 逐项处理重复失败，避免重试已证实行不通的路径。"
         "在原方案内说明失败编号、修复目标和复测方法，"
         '返回 {"action":"retry","worker":1,"text":"返工要求"}，编号从 1 开始。'
         '无人可用、能力不足、不能继续或需变更原方案，返回 {"action":"stop","text":"原因"}。'
+    ),
+    "reconcile": (
+        "你是负责人，作为独立协调会话，先查清为什么多次退回。只读核实代码、原需求和工具权限。"
+        "对 objections 和 reconciliation 中相互冲突的要求，区分事实、可选偏好和真实阻塞。"
+        "用可复核的依据解释冲突，给出可直接替换的分工和验收措辞、最小验证步骤及备选方案。"
+        "不得删除需求或弱化验收，不代替监督人判断是否通过。"
+        '仅返回 {"text":"给下一版方案的具体修正建议"}。'
+    ),
+    "interpret": (
+        "你是给最终拍板人讲解的翻译员。只用下方材料，不调用工具、不访问项目、不表决、不指导执行。"
+        "用口语化简体中文概括最终结论。plan 说准备改什么和为什么，result 说实际做了什么和验证范围。"
+        "用具体使用场景把团队讨论中的取舍、分歧如何解决、代价和剩余风险讲给非技术用户。"
+        "不逐字复述内部消息、姓名、路径、凭据、代码或术语，不编造争论、承诺、推送或验收结论。"
+        "不得代用户同意或表示已批准。三句尽量控制在合计 150 字以内，便于直接朗读。"
+        '仅返回 {"headline":"对用户的影响","tradeoff":"团队怎么选、为什么","risk":"还需留意的事或未核实项"}。'
     ),
     "report": (
         "只读核实实际成果后简要向用户反馈。按原批准方案说明修改、测试依据、偏差、遗留风险，"
@@ -91,7 +112,7 @@ def prompt(step, **data):
     role = data.get("role")
     seat = {
         "lead": "共同负责人" if data.get("number", 1) > 1 else "主负责人",
-        "supervisor": "监督人", "scout": "调研员", "executor": "执行人", "acceptor": "独立验收员",
+        "supervisor": "监督人", "scout": "调研员", "executor": "执行人", "acceptor": "独立验收员", "interpreter": "决策翻译员",
     }.get(role, "团队成员")
     focus = {
         "acceptor": "以获批方案为唯一验收范围，独立判定各验收标准是否达成，不依赖监督人结论。",
@@ -100,6 +121,8 @@ def prompt(step, **data):
     if "focus" in data:
         focus += "请独立判断，优先遵循本人非空职责，focus 仅提示侧重点，仍须完成本阶段全部检查。"
     takeover = ""
+    if data.get("formatRetry"):
+        focus += "上次输出无法解析，请独立核实后严格按以下对象结构和条目数量重新输出，不加说明或代码块。"
     if "handoff" in data:
         takeover = (
             "这是一次同岗位接替。handoff.acting 是实际接手的成员编号。"
@@ -152,6 +175,8 @@ def _list(value, count, limit):
 
 def _plain(step, raw):
     """Accept clear text markers, never infer approval from natural-language prose."""
+    if step in ("reconcile", "interpret"):
+        raise InvalidReply("请按指定结构输出 JSON")
     if step == "report":
         return {"text": raw}
     if step == "verify":
@@ -205,6 +230,14 @@ def parse(step, raw, count=0):
         data = _plain(step, raw)
     if not isinstance(data, dict):
         raise InvalidReply("回复格式不正确")
+    if step == "interpret":
+        if set(data) != {"headline", "tradeoff", "risk"}:
+            raise InvalidReply("简报不包含任何决策字段")
+        lines = {k: _text(data[k], 160) for k in ("headline", "tradeoff", "risk")}
+        if any(not v.isprintable() or re.search(r"(?i)https?://|[a-z]:\\|```|已代.{0,6}(?:批准|同意)", v)
+               for v in lines.values()):
+            raise InvalidReply("简报包含不适合朗读的内容")
+        return lines
     if step == "draft":
         checks = data.get("checks")
         if not isinstance(checks, list) or not 1 <= len(checks) <= 12:
@@ -224,7 +257,7 @@ def parse(step, raw, count=0):
     result = {"text": _text(data.get("text"), 4000 if step == "report" else 2400)}
     if step == "report" and isinstance(data.get("commitTitle"), str):
         result["commitTitle"] = data["commitTitle"]
-    if step != "report":
+    if step not in ("report", "reconcile"):
         action = data.get("action")
         if not isinstance(action, str) or action not in _ACTIONS[step]:
             raise InvalidReply("缺少明确结论")

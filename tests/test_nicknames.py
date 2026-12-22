@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from agentx.nicknames import _CATALOG_V1, _deck_v1, nickname
+from agentx.nicknames import _CATALOG_V1, _deck_v1, legacy_nickname as nickname
 
 
 TASK = "7ad3a26e-ce59-41ff-8d82-631e3fd5528a"

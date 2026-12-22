@@ -71,6 +71,7 @@ async def phone(tmp_path):
             "execute": {"action": "done", "text": "结果已写入"},
             "verify": {"results": ["PASS 1 result.txt 实测 OK"]},
             "report": {"text": "结果已验收"},
+            "interpret": {"headline": "写入示例内容", "tradeoff": "只更新一个文件", "risk": "注意兼容性"},
         }
         return {"text": json.dumps(result[step]), "tokens": 8}
 
@@ -147,16 +148,18 @@ async def test_real_tls_to_decision_and_feedback(phone):
     await request("PUT", config, json=CONFIG)
     await request("POST", tasks, json={"goal": "执行"})
     await wait_for_stage(host, "awaiting_plan")
-    assert calls == ["draft", "review"] and not (root / "result.txt").exists()
+    assert calls == ["draft", "review", "interpret"] and not (root / "result.txt").exists()
     snapshot = await request("GET", "state")
     task = snapshot["tasks"][0]
     assert task["plan"] and not task["report"]
     roster_path = f"tasks/{task['id']}/team"
     team = await request("GET", roster_path)
     assert team["taskId"] == task["id"] and team["revision"] == task["revision"]
-    assert len(team["members"]) == 4 and "members" not in task
+    assert len(team["members"]) == 5 and "members" not in task
+    assert task["brief"]["stage"] == "plan" and task["brief"]["passes"] == 1
+    assert all(isinstance(m["costume"], int) for m in team["members"])
     names = {(m["role"], m["number"]): m["nickname"] for m in team["members"]}
-    assert len(set(names.values())) == 4 and all(m["nameCategory"] for m in team["members"])
+    assert len(set(names.values())) == 5 and all(m["nameCategory"] for m in team["members"])
     assert task["tokenBreakdown"] and all(
         row["nickname"] == names[row["role"], row["number"]] for row in task["tokenBreakdown"]
     )
@@ -171,8 +174,9 @@ async def test_real_tls_to_decision_and_feedback(phone):
     await wait_for_stage(host, "awaiting_result")
     assert (root / "result.txt").read_text() == "OK"
     final = await request("GET", "state")
-    assert calls == ["draft", "review", "execute", "verify", "report"]
-    assert final["usage"][0]["tokens"] == 40
+    assert calls == ["draft", "review", "interpret", "execute", "verify", "report", "interpret"]
+    assert final["tasks"][0]["brief"]["stage"] == "result"
+    assert final["usage"][0]["tokens"] == 56
     task = final["tasks"][0]
     assert "验收通过" in task["report"]
     await request("POST", url, json={"revision": task["revision"], "action": "accept"})
@@ -196,7 +200,7 @@ async def test_replacing_directory_invalidates_authorization(phone):
     await request("POST", f"tasks/{task['id']}/decision",
                   json={"revision": task["revision"], "action": "approve"})
     await wait_for_stage(host, "failed")
-    assert calls == ["draft", "review"] and not (root / "result.txt").exists()
+    assert calls == ["draft", "review", "interpret"] and not (root / "result.txt").exists()
     await request("PUT", f"projects/{pid}/config", 404, json=CONFIG)
 
 
@@ -245,7 +249,7 @@ async def test_large_roster_and_legacy_overwrite_protection(phone):
                 supervisors=[detail]*32, executors=[detail]*32, acceptors=[detail]*32)
     await request("PUT", endpoint, json=team)
     result = await request("GET", "state")
-    assert result["teamVersion"] == 2 and result["projects"][0]["config"] == team
+    assert result["teamVersion"] == 3 and result["projects"][0]["config"] == team
     await request("PUT", endpoint, 400, json=CONFIG)
     await request("PUT", endpoint, 400, json=dict(team, coLeads=[MEMBER]*32))
     await request("PUT", endpoint, 400, json=dict(team, acceptors=[dict(MEMBER, role="executor")]))

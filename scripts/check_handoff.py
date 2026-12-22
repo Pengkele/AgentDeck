@@ -160,7 +160,7 @@ async def exercise(home, work, binaries, server):
             phone.headers["Authorization"] = "Bearer " + auth["token"]
             workers = [dict(member(name), instructions=task)
                        for name, task in zip(("claude", "agy"), ASSIGNMENTS, strict=True)]
-            team = dict(lead=member("codex"), supervisors=[member("codex")],
+            team = dict(lead=member("codex"), interpreter=member("codex"), supervisors=[member("codex")],
                         executors=workers, acceptors=[member("agy")],
                         scout=member("codex"), minutes=3, schedule=dict(unit="off", every=1))
             if server.agy_lead:
@@ -169,7 +169,7 @@ async def exercise(home, work, binaries, server):
             await request("POST", f"projects/{pid}/tasks", dict(goal=GOAL))
             plan = await until("awaiting_plan")
             assert all(item in plan["plan"] for item in ASSIGNMENTS)
-            assert len(calls) == (4 if server.agy_lead else 2)
+            assert len(calls) == (5 if server.agy_lead else 3)
             assert not server.rejections and not any(p.exists() for p in files)
             target = f"tasks/{plan['id']}"
             approval = dict(action="approve", revision=plan["revision"])
@@ -185,10 +185,11 @@ async def exercise(home, work, binaries, server):
             drafts = ([("draft", "lead", 1, 1, "agy"), ("draft", "lead", 1, 2, "codex"),
                        ("review", "lead", 2, 2, "codex")] if server.agy_lead else [("draft", "lead", 1, 1, "codex")])
             assert calls == drafts + [
-                ("review", "supervisor", 1, 1, "codex"),
+                ("review", "supervisor", 1, 1, "codex"), ("interpret", "interpreter", 1, 1, "codex"),
                 ("execute", "executor", 1, 1, "claude"), ("execute", "executor", 1, 2, "agy"),
                 ("execute", "executor", 2, 2, "agy"), ("verify", "supervisor", 1, 1, "codex"),
                 ("verify", "acceptor", 1, 1, "agy"), ("report", "lead", 1, chief, "codex"),
+                ("interpret", "interpreter", 1, 1, "codex"),
             ]
             # The decision and the replacement ledger must survive a restart,
             # without rerunning either already completed assignment.
