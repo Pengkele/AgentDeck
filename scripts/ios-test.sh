@@ -33,18 +33,24 @@ cleanup() {
 }
 trap cleanup EXIT
 echo "Starting $model on $runtime at $(date -u)"
-# Let CoreSimulator start while Xcode compiles. Xcode waits for the selected
-# simulator before launching the test host.
-xcrun simctl boot "$device"
+# Start the loopback fixture before the first simulator boot puts pressure
+# on the host. A cold Intel runner can take tens of seconds to initialise.
 rm -f "$fixture"
 python3 scripts/ios-pin-test.py "$fixture" &
 server=$!
-for i in {1..50}; do
-  [[ -s "$fixture" ]] && break
-  kill -0 "$server"
-  sleep 0.2
+xcrun simctl boot "$device"
+for i in {1..120}; do
+  if [[ -s "$fixture" ]]; then break; fi
+  if ! kill -0 "$server" 2>/dev/null; then
+    echo "The simulator TLS fixture stopped before publishing its configuration" >&2
+    exit 1
+  fi
+  sleep 1
 done
-[[ -s "$fixture" ]]
+if [[ ! -s "$fixture" ]]; then
+  echo "Timed out waiting for simulator TLS fixture" >&2
+  exit 1
+fi
 
 # Scope the loopback exception to the simulator's debug build.
 python3 - "$build/TestApp.plist" "$fixture" "$consent" <<'PY'

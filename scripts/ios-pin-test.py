@@ -135,10 +135,13 @@ def main(output):
         server.access = "TeSt_7-" + secrets.token_urlsafe(27)
         server.pending = False
         server.socket = tls.wrap_socket(server.socket, server_side=True)
-        output.write_text(
+        pending = output.with_suffix(".tmp")
+        pending.write_text(
             json.dumps({"origin": f"https://127.0.0.1:{server.server_port}", "pin": pin}),
             encoding="utf-8",
         )
+        pending.replace(output)
+        print("Simulator TLS fixture ready", flush=True)
         server.serve_forever()
 
 
