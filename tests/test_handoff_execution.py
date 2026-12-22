@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 import pytest_asyncio
 
-from agentx import discovery, harness_discovery, remote, service
+from agentx import discovery, handoff, harness_discovery, remote, service
 from agentx.availability import Unavailable
 from agentx.nicknames import nickname
 
@@ -43,6 +43,7 @@ class Project:
         self.writes = []
         self.hook = None
         self.reject = 0
+        self.rework = dict(action="retry", worker=1, text="补充检查")
 
     async def members(self):
         response = await self.host.team(Mock(match_info={"task": self.tid}))
@@ -74,7 +75,7 @@ class Project:
             result = dict(results=["FAIL 1 需要补测" if self.reject else "PASS 1 已检查"])
             self.reject = max(0, self.reject - 1)
         elif stage == "rework":
-            result = dict(action="retry", worker=1, text="补充检查")
+            result = self.rework
         else:
             assert stage == "report"
             result = dict(text="已交付")
@@ -148,6 +149,10 @@ async def test_partial_work_chain_different_tools_and_rework(project):
     assert "只处理本人" not in json.dumps(active.members, ensure_ascii=False)
     review = next(e for step, e in p.events if step == "verify")
     assert review["work"][0]["acting"] == 4 and review["work"][0]["worker"] == 1
+    fix = next(e for step, e in p.events if step == "rework")
+    assert [row["actor"] for row in fix["executorCapabilities"]] == [4, 2, 4, 4]
+    assert "沙箱内命令" in fix["executorCapabilities"][0]["capability"]
+    assert fix["approved"]["workers"] == p.assignments
     stats = await p.members()
     assert stats[1]["tokens"] == 9 and stats[4]["tokens"] == 52
     assert "tokens" not in stats[3]
@@ -160,6 +165,55 @@ async def test_partial_work_chain_different_tools_and_rework(project):
     await p.engine.start()
     assert await p.members() == stats
     assert p.engine.tasks()[0] == final
+
+
+async def test_rework_uses_frozen_tools_after_codex_to_claude_handoff(project):
+    p = project
+    p.config["executors"] = [execution("codex", "a"), execution("claude", "b"), execution("agy", "c")]
+    p.errors = {"a": Unavailable("quota")}
+    p.reject = 1
+    await p.begin()
+    p.engine.save_config(p.project, str(p.cwd), p.config | {"executors": [execution("codex", "other")]})
+    p.approve()
+    final = await p.settled()
+    assert final["phase"] == "awaiting_result" and p.writes == [(1, 2), (2, 2), (3, 3), (1, 2)]
+    assert all(("executorCapabilities" in data) == (stage == "rework") for stage, data in p.events)
+    fix = next(data for stage, data in p.events if stage == "rework")
+    rows = fix["executorCapabilities"]
+    assert [(r["worker"], r["actor"], r["harness"], r["model"]) for r in rows] == [
+        (1, 2, "claude", "b"), (2, 2, "claude", "b"), (3, 3, "agy", "c")
+    ]
+    assert rows[0]["assignedHarness"] == "codex" and all(r["available"] for r in rows)
+    assert "无终端命令" in rows[0]["capability"] and "策略限制" in rows[2]["capability"]
+    assert all("能力不足" in call.prompt and "blocked" in call.prompt for call in p.runs)
+
+
+async def test_no_available_executor_at_rework_can_stop_and_report(project, monkeypatch):
+    p = project
+    p.reject = 1
+    p.rework = dict(action="stop", text="没有可执行复测的成员")
+    choose = handoff.Rotation.choose
+
+    def lose_executors_after_work(rotation, members, role, seat, step):
+        if step == "verify":
+            # Simulate losing every tool after the last successful write.
+            for n in range(1, len(members["executor"]) + 1):
+                rotation.unavailable["executor", n] = "connection"
+        return choose(rotation, members, role, seat, step)
+
+    monkeypatch.setattr(handoff.Rotation, "choose", lose_executors_after_work)
+    await p.begin()
+    p.approve()
+    final = await p.settled()
+    assert final["phase"] == "awaiting_result" and final["report"].startswith("执行受阻")
+    assert len(p.runs) == 4 and [stage for stage, _ in p.events[-3:]] == ["verify", "rework", "report"]
+    fix, report = [data for _, data in p.events[-2:]]
+    rows = fix["executorCapabilities"]
+    assert len(rows) == 4 and all(not row["available"] and row["actor"] is None for row in rows)
+    assert report["blocked"] == p.rework["text"]
+    assert "executorCapabilities" not in report
+    for key in ("approved", "work", "evidence", "reviewers"):
+        assert fix[key] == report[key]
 
 
 async def test_maximum_size_same_role_failure_is_finite_without_crossing_roles(project):

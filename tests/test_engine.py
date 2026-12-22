@@ -418,6 +418,7 @@ async def test_scheduler_coalesces_ticks_and_requires_unanimous_filing(lab, monk
     task = await settle(service)
     assert task["goal"] == "新提案" and task["phase"] == "awaiting_plan"
     assert cli.steps.count("survey") == 2 and "execute" not in cli.steps
+    assert all(c.payload["focus"].startswith("综合检查") for c in cli.calls if c.step == "survey")
     prior = [c for c in cli.calls if c.step == "survey"][-1].payload["recent"]
     assert prior[0]["summary"] == "暂缓"
     now += 3600
@@ -427,7 +428,83 @@ async def test_scheduler_coalesces_ticks_and_requires_unanimous_filing(lab, monk
     service.save_config("p", root, team(unit="off"))
     now += 3600
     await service.tick()
-    assert not service.busy()
+    assert not service.busy() and cli.steps.count("survey") == 2
+
+
+def test_coordination_prompt_requirements():
+    survey = prompts.prompt("survey")
+    for text in ("日期或版本", "适用条件", "局限", "验证方法", "回退", "最近十条", "去重", "只选一个",
+                 "项目隐私", "离线", "未联网", "没有新依据时跳过"):
+        assert text in survey
+    assert not any(text in survey for text in ("万星", "10000", "多智能体", "DeerFlow"))
+    for step in ("synthesize", "draft"):
+        assert all(text in prompts.prompt(step) for text in ("按问题去重", "分歧", "冲突", "取舍依据", "验证方法"))
+    assert all(text in prompts.prompt("execute") for text in ("交接", "改动", "接口", "测试", "冲突", "能力不足", "blocked"))
+    assert all(text in prompts.prompt("rework") for text in ("失败编号", "修复目标", "复测方法", "能力不足", "stop"))
+
+
+async def test_stage_directions_cross_role_boundaries_and_keep_every_check(lab, monkeypatch):
+    service, cli, root = lab
+    now = 1_800_000_000
+    monkeypatch.setattr(engine, "_now", lambda: now)
+    config = team(reviewers=2, unit="hour") | {
+        "additionalScouts": [binding("s2"), specialist("s3"), binding("s4")],
+        "coLeads": [binding("co")],
+        "acceptors": [binding("qa"), binding("scope"), binding("cost"), binding("qa2")],
+    }
+    service.save_config("p", root, config)
+    now += 3600
+    await service.tick()
+    plan = await settle(service)
+    assert plan["phase"] == "awaiting_plan" and "execute" not in cli.steps
+    decide(service, plan, "approve")
+    task = await settle(service)
+    assert task["report"].startswith("验收通过")
+    for step, expected in {
+        "survey": ["项目价值", "实现路径", "自定义职责", "风险"],
+        "review": ["正确性", "兼容性", "测试"],
+        "verify": ["正确性", "兼容性", "测试", "权限", "效率", "正确性"],
+    }.items():
+        calls = [c for c in cli.calls if c.step == step]
+        for call, prefix in zip(calls, expected, strict=True):
+            assert call.payload["focus"].startswith(prefix)
+            if step == "verify":
+                assert call.payload["approved"]["checks"] == ["可构建", "单测"]
+    assert cli.calls[2].payload["instructions"] == specialist("s3")["instructions"]
+    assert task["report"].count("运行 20 例通过") == 6
+
+
+@pytest.mark.parametrize("count", [5, 64])
+async def test_long_evidence_summarized_only_for_lead_and_report_keeps_original(lab, count):
+    service, cli, root = lab
+    supervisors = min(32, count)
+    config = team(reviewers=supervisors) | {"acceptors": [binding(f"a{i}") for i in range(count - supervisors)]}
+    service.save_config("p", root, config)
+    checks = [f"条件{n}" for n in range(1, 13)]
+    cli.replies["draft"] = [dict(outline="核对证据", workers=["调整"], checks=checks)]
+    rows = [[f"PASS {n} 成员{i}".ljust(600, "甲") for n in range(1, 13)] for i in range(count)]
+    rows[-1][-1] = "FAIL 12 偏差".ljust(600, "乙")
+    cli.replies["verify"] = [dict(results=row) for row in rows]
+    cli.replies["rework"] = ["STOP 无法继续"]
+    service.submit("p", "复核长证据")
+    decide(service, await settle(service), "approve")
+    task = await settle(service)
+    assert task["phase"] == "awaiting_result" and task["report"].startswith("执行受阻")
+    fix, summary = cli.calls[-2:]
+    assert [fix.step, summary.step] == ["rework", "report"]
+    assert fix.payload["evidence"] == summary.payload["evidence"]
+    evidence = summary.payload["evidence"]
+    assert sum(len(item) for row in evidence for item in row) == 24000
+    assert evidence[-1][-1] == rows[-1][-1]
+    assert summary.payload["reviewers"] == (
+        [["supervisor", n + 1] for n in range(supervisors)]
+        + [["acceptor", n + 1] for n in range(count - supervisors)]
+    )
+    for row, original in zip(evidence, rows, strict=True):
+        for item, full in zip(row, original, strict=True):
+            assert full.startswith(item.removesuffix("…"))
+    assert "1. 通过　" + rows[0][0].split(" ", 2)[2] in task["report"]
+    assert "12. 未通过　" + rows[-1][-1].split(" ", 2)[2] in task["report"]
 
 
 def test_schedule_month_end_and_other_intervals():
@@ -563,6 +640,7 @@ async def test_old_pending_plan_keeps_single_combined_review_across_restart(lab,
     report = await settle(service)
     assert report["phase"] == "awaiting_result"
     assert cli.steps == ["draft", "review", "execute", "verify", "report"]
+    assert all(c.payload["focus"].startswith("综合检查") for c in cli.calls if c.step in ("review", "verify"))
     assert [c.model for c in cli.calls] == ["lead", "reviewer1", "worker1", "reviewer1", "lead"]
 
 

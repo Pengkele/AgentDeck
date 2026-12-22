@@ -14,6 +14,8 @@ from uuid import uuid4
 
 from . import handoff, prompts, team_progress
 from .availability import Unavailable, has_peer, network_failure
+from .coordination import Coordination
+from .feedback import evidence_summary
 
 
 _PUBLIC = "id projectId goal phase plan report revision updatedAt createdAt round".split()
@@ -96,12 +98,6 @@ def _work_summary(events):
         return []
     limit = 18000 // len(events)
     return [dict(event, text=_short(event["text"], limit)) for event in events[:-1]] + [events[-1]]
-
-
-def _evidence_summary(reviews):
-    # Preserve each decision and criterion number even for 64 reviewers × 12 checks.
-    limit = max(64, 24000 // sum(len(items) for items in reviews))
-    return [[_short(item, limit) for item in items] for items in reviews]
 
 
 def _overlap(first, second):
@@ -508,6 +504,8 @@ class _Round:
                    for m in members]
             for role, members in self.members.items()
         }
+        self.coord = Coordination(self.members, self.roster, self.reviewers, self.verifiers)
+        self.previous_objections = {}
         self.plan = json.loads(row["proposal"])
 
     def _remaining(self):
@@ -544,16 +542,13 @@ class _Round:
     async def _invoke(self, step, role, number, actor, context):
         self._guard()
         binding = self.members[role][actor - 1]
-        duty = self.members[role][number - 1]
         if actor != number:
             context = dict(context, handoff=dict(
                 assigned=number, acting=actor, cause=self.rotation.unavailable[role, number],
             ))
-        # Custom duties are prompt data only. They never select a command or a permission.
-        message = prompts.prompt(
-            step, goal=self.row["goal"], role=role, number=number, team=self.roster,
-            title=duty.get("title", ""), instructions=duty.get("instructions", ""), **context,
-        )
+        # Never cache private feedback in the context shared by retry attempts.
+        data = self.coord.context(step, role, number, actor, context, self.previous_objections)
+        message = prompts.prompt(step, goal=self.row["goal"], **data)
         task_id = self.row["id"]
         # Progress is ephemeral and never changes an approval revision. It cannot
         # survive cancellation, a failed CLI invocation or a host restart.
@@ -621,14 +616,14 @@ class _Round:
         recent = [dict(goal=r["goal"][:300], outcome=r["phase"], summary=r["report"][:200]) for r in prior]
         surveys = [await self._ask("survey", "scout", n, recent=recent)
                    for n in range(1, len(self.members["scout"]) + 1)]
-        candidates = [{"scout": n, "text": result["text"]} for n, result in enumerate(surveys, 1)
-                      if result["action"] == "suggest"]
+        candidates, sources = self.coord.candidates(surveys, self.rotation.coverage)
         if not candidates:
             reasons = "\n".join(_short(item["text"], 300) for item in surveys)
             self._advance("completed", hidden=1, running=0, report=reasons)
             return False
         if len(candidates) > 1:
-            chosen = await self._ask("synthesize", "lead", candidates=candidates, recent=recent)
+            chosen = await self._ask("synthesize", "lead", candidates=candidates,
+                                     candidateSources=sources, recent=recent)
             if chosen["action"] == "skip":
                 self._advance("completed", hidden=1, running=0, report=chosen["text"])
                 return False
@@ -645,7 +640,7 @@ class _Round:
         return True
 
     async def _plan(self):
-        objections = []
+        objections, sources = [], []
         prior = json.loads(self.row["previous"])
         if "report" in prior:
             prior["report"] = _short(prior["report"], 18000)
@@ -653,11 +648,11 @@ class _Round:
                        budgetMinutes=self.config["minutes"], priorRound=prior)
         for _ in range(_MAX_CORRECTIONS + 1):
             self.plan = await self._ask(
-                "draft", "lead", **context, draft=self.plan, objections=objections,
+                "draft", "lead", **context, draft=self.plan, objections=objections, objectionSources=sources,
             )
             votes = [await self._ask("review", role, n, **context, draft=self.plan)
                      for role, n in self.reviewers]
-            objections = [_short(v["text"], 28000 // len(votes)) for v in votes if v["action"] != "approve"]
+            objections, sources, self.previous_objections = self.coord.objections(votes, self.rotation.coverage)
             if not objections:
                 self._advance("awaiting_plan", running=0, remaining=self._remaining(),
                               plan=prompts.plan_text(self.plan, self.config) + self.rotation.summary(),
@@ -682,6 +677,25 @@ class _Round:
                 return reply["text"]
             direction = reply["text"]
 
+    def _rework_capabilities(self):
+        # Worker numbers index approved.workers. Preview the same frozen rotation
+        # as execute, without recording a handoff or promising tool availability.
+        rows = []
+        for worker, original in enumerate(self.members["executor"], 1):
+            row = dict(worker=worker, assignedHarness=original["harness"])
+            try:
+                actor = self.rotation.choose(self.members, "executor", worker, "execute")
+            except RuntimeError:
+                # The lead can still stop and report when nobody can take over.
+                row.update(available=False, actor=None)
+            else:
+                binding = self.members["executor"][actor - 1]
+                tool = binding["harness"]
+                row.update(available=True, actor=actor, harness=tool, model=binding["model"],
+                           capability=prompts.EXECUTOR_CAPABILITIES[tool])
+            rows.append(row)
+        return rows
+
     async def _execute(self):
         work = []
         for worker, direction in enumerate(self.plan["workers"], 1):
@@ -696,14 +710,14 @@ class _Round:
                         for role, n in self.verifiers]
             reviewers = [(role, self.rotation.coverage.get((role, n, "verify"), n))
                          for role, n in self.verifiers]
-            feedback = dict(approved=self.plan, work=history, evidence=_evidence_summary(evidence),
+            feedback = dict(approved=self.plan, work=history, evidence=evidence_summary(evidence),
                             reviewers=reviewers)
             if reviewers != self.verifiers:
                 feedback["reviewDuties"] = self.verifiers
             passed = all(item.startswith("PASS ") for review in evidence for item in review)
             if blocked or passed or attempt == _MAX_CORRECTIONS:
                 break
-            fix = await self._ask("rework", "lead", **feedback)
+            fix = await self._ask("rework", "lead", **feedback, executorCapabilities=self._rework_capabilities())
             if fix["action"] == "stop":
                 blocked = fix["text"]
                 break
