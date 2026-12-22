@@ -23,8 +23,10 @@ concurrency:
 
 jobs:
   iphone:
-    runs-on: macos-15
-    timeout-minutes: 30
+    # Exercise both simulator architectures. Use the separate Intel pool for
+    # dev pushes so an arm64 backlog does not block development checks.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 35
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
@@ -48,7 +50,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.stream_fixture != ''
         run: bash scripts/ios-check-local.sh
       - name: Run XCTest and capture the interface
-        timeout-minutes: 15
+        timeout-minutes: 22
         env:
           AGENTX_STREAM_FIXTURE: ${{ inputs.stream_fixture }}
         run: bash scripts/ios-test.sh
