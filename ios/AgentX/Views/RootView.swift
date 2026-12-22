@@ -246,7 +246,8 @@ extension WorkItem {
     var status: String {
         switch phase {
         case "research": return "前沿调研中"
-        case "planning": return "制定方案中"
+        case "planning": return (reviewPass ?? 1) > 1 ? "内部复核 · 第 \(reviewPass ?? 1) 次" : "制定方案中"
+        case "internal_hold": return "内审暂停"
         case "awaiting_plan": return "待审方案"
         case "executing": return "执行中"
         case "verifying": return "验证中"

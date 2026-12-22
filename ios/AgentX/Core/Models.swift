@@ -81,11 +81,15 @@ struct Config: Codable, Hashable, Sendable {
     var additionalScouts: [RoleBinding]? = nil
     var acceptors: [RoleBinding]? = nil
     var gitDelivery: GitPolicy? = nil
+    var interpreter: RoleBinding? = nil
 
     // Windows 2.0 accepts exactly the original six team keys and three role
     // keys. Empty extension fields are harmless, but never drop an actual
     // responsibility or team member because a host was rolled back.
     func encoded(for teamVersion: Int?, gitVersion: Int? = nil) throws -> Data {
+        if interpreter != nil && (teamVersion ?? 1) < 3 {
+            throw AgentError.message("请升级 Windows 服务后再配置翻译员。")
+        }
         if gitDelivery != nil && ((gitVersion ?? 0) < 1 || (teamVersion ?? 1) < 2) {
             throw AgentError.message("请先升级 Windows 服务，再设置 Git 交付。")
         }
@@ -152,6 +156,8 @@ struct WorkItem: Codable, Hashable, Identifiable, Sendable {
     var tokens: Int? = nil
     var tokenBreakdown: [TaskTokenUsage]? = nil
     var delivery: GitDelivery? = nil
+    var brief: DecisionBrief? = nil
+    var reviewPass: Int? = nil
 }
 
 struct TaskTokenUsage: Codable, Hashable, Sendable {
@@ -182,6 +188,7 @@ struct TaskActivity: Codable, Hashable, Sendable {
         case "supervisor": return "监督"
         case "executor": return "执行"
         case "acceptor": return "验收"
+        case "interpreter": return "翻译员"
         default: return "成员"
         }
     }
@@ -198,6 +205,7 @@ struct TaskActivity: Codable, Hashable, Sendable {
         case "verify": return "测试验收"
         case "rework": return "安排返工"
         case "report": return "总结反馈"
+        case "interpret": return "整理决策简报"
         default: return "处理中"
         }
     }

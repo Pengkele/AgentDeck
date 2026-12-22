@@ -88,6 +88,7 @@ private extension WidgetActivity {
         case "awaiting_plan": return "待审方案"
         case "executing": return "执行中"
         case "verifying": return "验证中"
+        case "internal_hold": return "内审暂停"
         case "awaiting_result": return "待验收"
         case "delivering": return "交付中"
         case "merging": return "合并中"

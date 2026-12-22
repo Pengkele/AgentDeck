@@ -18,12 +18,20 @@ struct DecisionView: View {
                     VStack(alignment: .leading, spacing: 20) {
                         ConnectionNote()
                         heading(item)
+                        if let brief = item.currentBrief {
+                            BriefPanel(brief: brief, prompt: item.decisionPrompt)
+                                .id(item.revision)
+                        }
+                        if item.phase == "internal_hold" {
+                            Text("内审尚未通过。团队已暂停，不会自动执行或交付。")
+                                .foregroundStyle(AXPalette.muted).axPanel()
+                        }
                         if let delivery = item.delivery {
                             GitPanel(data: delivery, phase: item.phase)
                         }
                         if !item.needsAction && !item.closed { TaskTeamPanel(item: item) }
                         if !item.plan.trimmed.isEmpty {
-                            if item.report.trimmed.isEmpty {
+                            if item.report.trimmed.isEmpty && item.currentBrief == nil {
                                 content("负责人方案", value: item.plan)
                             } else {
                                 DisclosureGroup("查看方案") {
@@ -35,7 +43,12 @@ struct DecisionView: View {
                         }
                         if !item.report.trimmed.isEmpty {
                             let parts = item.report.components(separatedBy: "\n\n监督 1 · ")
-                            content(item.phase == "failed" ? "中断原因" : "负责人反馈", value: parts[0])
+                            if item.currentBrief != nil {
+                                DisclosureGroup("负责人反馈") { bodyText(parts[0]).padding(.top, 10) }
+                                    .axPanel()
+                            } else {
+                                content(item.phase == "failed" ? "中断原因" : "负责人反馈", value: parts[0])
+                            }
                             if parts.count > 1 {
                                 DisclosureGroup("逐项验收记录") {
                                     bodyText("监督 1 · " + parts.dropFirst().joined(separator: "\n\n监督 1 · "))
@@ -67,6 +80,9 @@ struct DecisionView: View {
                     if !item.closed && !["delivering", "merging"].contains(item.phase) {
                         ToolbarItem(placement: .topBarTrailing) {
                             Menu {
+                                if item.phase == "internal_hold" {
+                                    Button("补充条件", systemImage: "square.and.pencil") { revising = item }
+                                }
                                 Button("取消任务", systemImage: "stop.circle", role: .destructive) {
                                     cancelling = item
                                 }

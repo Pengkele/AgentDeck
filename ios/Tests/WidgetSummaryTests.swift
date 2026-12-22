@@ -73,10 +73,10 @@ final class WidgetSummaryTests: XCTestCase {
 
     func testSafeTaskNicknameMatchesTheTeamAndRetainsRole() {
         var active = item("executing", at: 600, actorName: "缓存优化")
-        active.activity?.nickname = "王菲"
+        active.activity?.nickname = "阿黛尔"
         let widget = device([active]).widgetSummary(at: time)
         XCTAssertEqual(widget.activity?.role, "执行")
-        XCTAssertEqual(widget.activity?.title, "王菲")
+        XCTAssertEqual(widget.activity?.title, "阿黛尔")
         active.activity?.nickname = "https://private.invalid"
         XCTAssertEqual(device([active]).widgetSummary(at: time).activity?.title, "缓存优化")
     }

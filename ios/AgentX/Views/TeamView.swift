@@ -170,6 +170,7 @@ private struct TeamEditor: View {
             if extended {
                 roster(.acceptor)
                 roster(.scout)
+                if (state.teamVersion ?? 1) >= 3 { roster(.interpreter) }
                 let available = config.availableSlots(extended: true)
                 Button {
                     let preferred: [TeamStage] = [.executor, .supervisor, .acceptor, .scout, .lead]
@@ -464,7 +465,7 @@ private struct RoleEditor: View {
         Section {
             if adding {
                 Picker("参与阶段", selection: $stage) {
-                    ForEach(TeamStage.allCases) { option in
+                    ForEach(TeamStage.allCases.filter { $0 != .interpreter }) { option in
                         Text(option.phase).tag(option).disabled(slots[option] == nil)
                     }
                 }

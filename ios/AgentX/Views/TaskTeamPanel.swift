@@ -238,7 +238,7 @@ private struct TeamChart: View {
         let active = live && group.working
         return VStack(spacing: 4) {
             ZStack(alignment: .bottomTrailing) {
-                member.portrait(57, live: live)
+                member.portrait(reports.count > 4 ? 48 : 57, live: live)
                     .background(AXPalette.accent.opacity(active ? 0.11 : 0.035), in: Circle())
                     .overlay(Circle().strokeBorder(AXPalette.accent.opacity(active ? 0.62 : 0), lineWidth: 1.5))
                 if live {

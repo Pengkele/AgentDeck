@@ -19,6 +19,7 @@ struct AgentMember: Codable, Hashable, Sendable, Identifiable {
     var totalChecks: Int? = nil
     var nickname: String? = nil
     var nameCategory: String? = nil
+    var costume: Int? = nil
 
     var id: String { role + "-" + String(number) }
 }
