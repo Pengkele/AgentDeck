@@ -715,6 +715,14 @@ class _Round:
                 self._defer(exc.kind)
             try:
                 answer = await self._invoke(step, role, number, actor, context)
+            except prompts.InvalidReply:
+                if not context.get("checkNumbers"):
+                    raise
+                # A full reply, format correction and focused batch all
+                # failed. Retire this verifier for now, never record a vote.
+                self._guard()
+                self.rotation.record(self.engine._db, role, number, actor, step, "format")
+                raise
             except Unavailable as exc:
                 self._guard()
                 self.rotation.record(self.engine._db, role, number, actor, step, exc.kind)
@@ -867,7 +875,7 @@ class _Round:
                     for group in prompts.verify_groups(self.plan):
                         rows.extend(await self._ask(step, role, number, formatRetry=True,
                                                     checkNumbers=group, **context))
-                except Unavailable:
+                except (Unavailable, prompts.InvalidReply):
                     continue  # _ask retires that actor before returning here.
                 return rows
 

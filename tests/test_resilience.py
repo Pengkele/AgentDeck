@@ -332,3 +332,35 @@ async def test_two_malformed_twelve_point_reviews_recover_without_skipping_check
     assert cli.steps.count("execute") == 1 and cli.steps.count("report") == 1
     assert all(f"证据第{n}项" in task["report"] for n in indices)
     assert "格式错误" not in json.dumps(task, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("fault", [Unavailable("connection"), "PASS 1 错误的编号"])
+async def test_partial_verification_is_restarted_when_a_peer_takes_over(mobile, tmp_path, fault):
+    service, cli = mobile
+    cli.replies["verify"] = [
+        "不完整", "不完整", "PASS 1 前任的局部证据", fault,
+        "PASS 1 接替者重新检查", "PASS 2 接替者逐条验证",
+        "PASS 1 本人职责一\nPASS 2 本人职责二",
+    ]
+    approved = await propose(service, tmp_path, reviewers=2)
+    decide(service, approved, "approve")
+    task = await settle(service)
+    assert_ready(task, approved)
+    assert "前任的局部证据" not in task["report"] and "接替者重新检查" in task["report"]
+    checks = [c for c in cli.calls if c.step == "verify" and c.model == "reviewer2"]
+    assert [(c.payload["number"], c.payload.get("checkNumbers")) for c in checks] == [
+        (1, [1]), (1, [2]), (2, None),
+    ]
+    assert cli.steps.count("execute") == 1
+
+
+async def test_invalid_single_reviewer_backoff_is_finite(mobile, tmp_path, monkeypatch):
+    service, cli = mobile
+    cli.replies["verify"] = ["格式错误"] * 3
+    approved = await propose(service, tmp_path)
+    decide(service, approved, "approve")
+    pending = await settle(service)
+    assert pending["phase"] == "recovering" and "格式" in pending["recovery"]["reason"]
+    assert cli.steps.count("verify") == 3 and "report" not in cli.steps
+    assert_ready(await wake(service, monkeypatch), approved)
+    assert cli.steps.count("execute") == 1
