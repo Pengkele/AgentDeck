@@ -52,6 +52,7 @@ struct DevicesView: View {
         let snapshot = store.snapshots[device.id]
         let pending = snapshot?.tasks.filter(\.needsAction).count ?? 0
         let relay = store.streaming(device.id) ? "备用" : "中继"
+        let unavailable = store.reconnecting(device.id) ? "重连中" : "离线"
         return HStack(spacing: 12) {
             AXSymbol(name: "desktopcomputer")
             VStack(alignment: .leading, spacing: 6) {
@@ -81,7 +82,7 @@ struct DevicesView: View {
                 }
             }
             Spacer(minLength: 0)
-            StatusPill(online ? (store.activeRoute(device.id) == .relay ? relay : "直连") : "离线",
+            StatusPill(online ? (store.activeRoute(device.id) == .relay ? relay : "直连") : unavailable,
                        color: online ? AXPalette.success : AXPalette.caution)
                 .layoutPriority(1)
         }
@@ -156,12 +157,13 @@ struct DeviceView: View {
     private var snapshot: Snapshot? { store.snapshots[device.id] }
     private var online: Bool { store.onlineIDs.contains(device.id) }
     private var route: String {
-        guard online else { return "离线" }
+        guard online else { return store.reconnecting(device.id) ? "重连中" : "离线" }
         guard store.activeRoute(device.id) == .relay else { return "本地直连" }
         return store.streaming(device.id) ? "备用加密中继" : "专用加密中继"
     }
 
     private var connectionNotice: String? {
+        guard !store.reconnecting(device.id) else { return nil }
         guard let message = store.errors[device.id] else { return nil }
         let evidence = store.relayEvidence(device.id)
         // A fresh diagnostic can supersede a cached request to scan. Keep
@@ -222,7 +224,7 @@ struct DeviceView: View {
                     localOnly = false
                     removing = true
                 }
-                if !online {
+                if !online && !store.reconnecting(device.id) {
                     Button("仅从 iPhone 移除", role: .destructive) {
                         localOnly = true
                         removing = true

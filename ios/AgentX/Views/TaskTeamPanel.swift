@@ -42,7 +42,8 @@ final class TeamFeed: ObservableObject {
                 team = value
                 live = true
                 error = nil
-                if item.needsAction || item.closed { return }
+                // The heartbeat restarts this feed when work resumes.
+                if item.needsAction || item.closed || item.phase == "recovering" { return }
             } catch is CancellationError {
                 return
             } catch AgentError.stale {
@@ -146,7 +147,8 @@ struct TaskTeamPanel: View {
     private var warning: some View {
         HStack(spacing: 8) {
             Image(systemName: "clock.arrow.circlepath")
-            Text(store.isOnline ? (feed.error ?? "正在更新") : "离线 · 上次同步的成员状态")
+            let unavailable = store.isReconnecting ? "重连中" : "离线"
+            Text(store.isOnline ? (feed.error ?? "正在更新") : "\(unavailable) · 上次同步的成员状态")
                 .frame(maxWidth: .infinity, alignment: .leading)
             if store.isOnline && feed.error != nil {
                 Button("重试") { attempt += 1 }.foregroundStyle(AXPalette.accent)

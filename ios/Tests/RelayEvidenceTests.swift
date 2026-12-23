@@ -108,4 +108,13 @@ final class RelayEvidenceTests: XCTestCase {
         XCTAssertEqual(result.check?.checkedAt, now)
         XCTAssertFalse(result.offerRecovery)
     }
+
+    func testRetryWindowDoesNotClaimSuccessOrSuggestRepairing() {
+        var result = evidence(online: false, stream: passed)
+        result.reconnecting = true
+        XCTAssertEqual(result.readiness, .reconnecting)
+        XCTAssertFalse(result.offerRecovery)
+        result.reconnecting = false
+        XCTAssertEqual(result.readiness, .disconnected)
+    }
 }

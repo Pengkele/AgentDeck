@@ -28,8 +28,10 @@ final class AgentStore: ObservableObject {
     private var foreground: Task<Void, Never>?
     private var polls: [String: Task<Void, Never>] = [:]
     private var network: NWPathMonitor?
-    private var path: DeviceNetwork = .unknown
-    private var pathRevision = UUID()
+    private var route = NetworkRoute()
+    private var path: DeviceNetwork { route.network }
+    private var pathRevision: UUID { route.revision }
+    @Published private var recoveryTimers: [String: Task<Void, Never>] = [:]
     private var recheckAfterWrite: Set<String> = []
     private var maintenance: [String: Task<Void, Never>] = [:]
     private var repairAfter: [String: Date] = [:]
@@ -43,6 +45,10 @@ final class AgentStore: ObservableObject {
     var lastUpdated: Date? { selectedID.flatMap { lastSync[$0] } }
     var lastError: String? { errors[selectedID ?? ""] }
     var isOnline: Bool { selectedID.map { onlineIDs.contains($0) } ?? false }
+    var isReconnecting: Bool { selectedID.map { reconnecting($0) } ?? false }
+    func reconnecting(_ id: String) -> Bool {
+        foreground != nil && !onlineIDs.contains(id) && recoveryTimers[id] != nil
+    }
     var isRefreshing: Bool {
         guard let selectedID else { return false }
         return reads[selectedID] != nil || writes.contains(selectedID)
@@ -174,11 +180,7 @@ final class AgentStore: ObservableObject {
         monitor.pathUpdateHandler = { [weak self, weak monitor] path in
             Task { @MainActor in
                 guard let self, let monitor, self.network === monitor else { return }
-                let next = DeviceNetwork(path)
-                // An update can describe a different Wi-Fi network with
-                // the same interface type. Treat every new path as fresh.
-                self.resetRoute(to: next)
-                self.pollDevices()
+                self.resetRoute(to: DeviceNetwork(path))
             }
         }
         monitor.start(queue: .main)
@@ -191,18 +193,45 @@ final class AgentStore: ObservableObject {
         }
     }
 
+    // A previously confirmed PC can be reconnecting with a readable cache,
+    // but must not accept another write until a fresh response is verified.
+    // The deadline also covers a stalled retry and is never extended by polls.
+    private func beginRecovery(_ id: String) {
+        onlineIDs.remove(id)
+        guard foreground != nil, recoveryTimers[id] == nil, path != .cellularDenied else { return }
+        let grace: Duration = path == .disconnected ? .seconds(4) : .seconds(38)
+        recoveryTimers[id] = Task { [weak self] in
+            do { try await Task.sleep(for: grace) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.recoveryTimers[id] = nil
+            self.errors[id] = (self.path.failure ?? AgentError.offline).localizedDescription
+        }
+    }
+
+    private func endRecovery(_ id: String) {
+        recoveryTimers.removeValue(forKey: id)?.cancel()
+    }
+
     private func resetRoute(to next: DeviceNetwork) {
-        path = next
-        pathRevision = UUID()
+        let prior = path
+        guard route.move(to: next) else {
+            // A switch between two Wi-Fi networks can retain the same interface
+            // type. Reconsider LAN on the next heartbeat without tearing down
+            // a good relay or cancelling a slow encrypted response.
+            if next == .local { nextLocalProbe.removeAll() }
+            return
+        }
         nextLocalProbe.removeAll()
-        onlineIDs.removeAll()
         connections.removeAll()
         for device in devices {
             let id = device.id
             stopRead(id)
             if writes.contains(id) { recheckAfterWrite.insert(id) }
-            if let issue = next.failure { errors[id] = issue.localizedDescription }
+            if next.failure != nil || next == .unknown || prior == .disconnected { endRecovery(id) }
+            beginRecovery(id)
+            errors[id] = next.failure?.localizedDescription
         }
+        pollDevices()
     }
 
     // Each machine has at most one heartbeat in flight. An unreachable laptop
@@ -212,6 +241,8 @@ final class AgentStore: ObservableObject {
         for device in devices {
             let id = device.id
             guard reads[id] == nil, polls[id] == nil, !writes.contains(id) else { continue }
+            // Storage may have finished restoring after the initial path event.
+            if !onlineIDs.contains(id), errors[id] == nil { beginRecovery(id) }
             polls[id] = Task { [weak self] in
                 guard !Task.isCancelled else { return }
                 try? await self?.fetch(id)
@@ -681,6 +712,7 @@ final class AgentStore: ObservableObject {
         UserDefaults.standard.removeObject(forKey: updateKey(id))
         AgentAlerts.remove(deviceID: id, tasks: snapshots[id]?.tasks ?? [])
         stopRead(id)
+        endRecovery(id)
         credentials[id] = nil
         connections[id] = nil
         nextLocalProbe[id] = nil
@@ -865,10 +897,17 @@ final class AgentStore: ObservableObject {
             guard (try? JSONDecoder().decode(Receipt.self, from: data))?.ok == true
             else { throw AgentError.invalidResponse }
         } catch AgentError.rejected(let status, let text) {
-            if status == 409 || status == 401 { try? await fetch(id, afterWrite: true) }
+            if status == 401 {
+                onlineIDs.remove(id)
+                endRecovery(id)
+                errors[id] = AgentError.rejected(status, text).localizedDescription
+            } else if status == 409 { try? await fetch(id, afterWrite: true) }
             throw AgentError.rejected(status, text)
         } catch {
-            onlineIDs.remove(id)
+            // Resolve an uncertain outcome with a GET after unlocking. Never
+            // send the write again, even if another transport becomes available.
+            beginRecovery(id)
+            recheckAfterWrite.insert(id)
             errors[id] = error.localizedDescription
             throw AgentError.message("未收到操作确认，请同步后核对状态。")
         }
@@ -884,6 +923,12 @@ final class AgentStore: ObservableObject {
 
     private func fetch(_ id: String, afterWrite: Bool = false) async throws {
         guard let current = credentials[id], afterWrite || !writes.contains(id) else { return }
+        // A pull-to-refresh can coincide with a heartbeat. Join its state GET
+        // rather than cancelling the upload and competing for the same inbox.
+        if let read = inFlight[id] {
+            _ = try await read.value
+            return
+        }
         let nonce = UUID()
         reads[id] = nonce
         // A stable WAN session normally avoids probing unrelated LANs. Retry
@@ -892,12 +937,17 @@ final class AgentStore: ObservableObject {
         let retryLocal = route == .relay && current.mode != .relay &&
             (nextLocalProbe[id] ?? .distantPast) <= Date()
         let lastRoute = retryLocal ? nil : route
-        inFlight[id]?.cancel()
         let networkPath = path
         let preferStream = lastRoute == .relay ? connections[id]?.isStream == true : true
-        let read = Task {
-            try await DeviceConnection.sync(current, active: lastRoute, network: networkPath,
-                                            preferStream: preferStream)
+        let read = Task { [weak self] in
+            try await DeviceConnection.pollState(current, active: lastRoute, network: networkPath,
+                                                 preferStream: preferStream) { [weak self] delay in
+                guard let self, self.foreground != nil, self.reads[id] == nonce,
+                      self.onlineIDs.contains(id) || self.reconnecting(id) else { return false }
+                self.beginRecovery(id)
+                try await Task.sleep(for: delay)
+                return self.reads[id] == nonce && self.reconnecting(id)
+            }
         }
         inFlight[id] = read
         defer {
@@ -920,9 +970,10 @@ final class AgentStore: ObservableObject {
             }
         } catch {
             // A newer preference or write can deliberately supersede a poll.
-            guard reads[id] == nonce else { return }
-            onlineIDs.remove(id)
-            if !Task.isCancelled {
+            guard reads[id] == nonce, credentials[id] == current else { return }
+            if !Task.isCancelled, !(error is CancellationError) {
+                onlineIDs.remove(id)
+                endRecovery(id)
                 errors[id] = error.localizedDescription
                 if current.hasRemoteRoute && current.mode != .local,
                    let issue = error as? AgentError {
@@ -982,6 +1033,7 @@ final class AgentStore: ObservableObject {
         lastSync[id] = now
         connections[id] = result.connection
         onlineIDs.insert(id)
+        endRecovery(id)
         errors[id] = serviceNotice(value)
         // Avoid rewriting full task history on every idle heartbeat.
         old?.updatedAt = value.updatedAt

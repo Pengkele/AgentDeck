@@ -26,6 +26,21 @@ enum DeviceNetwork: Equatable, Sendable {
     }
 }
 
+/// NWPathMonitor also publishes changes to metadata (especially on cellular
+/// and tunnels). Only a transport change should supersede an in-flight read.
+struct NetworkRoute {
+    private(set) var network: DeviceNetwork = .unknown
+    private(set) var revision = UUID()
+
+    mutating func move(to next: DeviceNetwork) -> Bool {
+        // .unknown is an explicit foreground/background boundary.
+        guard next == .unknown || next != network else { return false }
+        network = next
+        revision = UUID()
+        return true
+    }
+}
+
 /// A verified channel belongs to exactly one device. A route carries no
 /// bearer token, relay access code or transient encryption material.
 enum DeviceConnection: Sendable {
@@ -183,6 +198,39 @@ enum DeviceConnection: Sendable {
 
     typealias Reader = @Sendable (DeviceCredential, ConnectionMode, Bool) async throws -> Reading
 
+    /// Retry only authenticated state GETs. Commands, pairing and user-initiated
+    /// diagnostics never enter this loop. A fresh read uses a fresh envelope.
+    static func pollState(
+        _ entry: DeviceCredential, active: ConnectionMode?, network: DeviceNetwork,
+        preferStream: Bool, reader: Reader? = nil,
+        waitToRetry: @MainActor @Sendable (Duration) async throws -> Bool
+    ) async throws -> Reading {
+        if let issue = network.failure { throw issue }
+        let delays: [Duration] = [.milliseconds(900), .seconds(3)]
+        var retries = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                let reading = try await sync(entry, active: retries == delays.count ? nil : active, network: network,
+                                             preferStream: preferStream, reader: reader)
+                try Task.checkCancellation()
+                return reading
+            } catch let issue as AgentError {
+                try Task.checkCancellation()
+                switch issue {
+                case .offline, .relayNoReply, .network(.interrupted), .network(.disconnected),
+                     .network(.localRoute), .network(.relayDNS), .network(.relayTimeout),
+                     .network(.relayUnreachable), .network(.relayBusy), .network(.streamTimeout),
+                     .network(.streamUnavailable), .rejected(408, _), .rejected(502...504, _):
+                    break
+                default: throw issue
+                }
+                guard retries < delays.count, try await waitToRetry(delays[retries]) else { throw issue }
+                retries += 1
+            }
+        }
+    }
+
     // Explicit test, independent of the current preference and LAN reachability.
     static func verifiedRelay(_ entry: DeviceCredential, only: Path? = nil, reader: Reader? = nil) async throws -> Reading {
         guard entry.hasRemoteRoute else { throw missingRelay }
@@ -217,8 +265,10 @@ enum DeviceConnection: Sendable {
             }
             return try await load(.local)
         }
-        if network == .cellular && !hasOverlayAddress(entry) {
-            // No Bonjour or private IP sweep on a mobile carrier network.
+        if (network == .cellular || (network == .privateTunnel && active == .relay)),
+           !hasOverlayAddress(entry) {
+            // No LAN sweep on a carrier network. On a VPN, give the proven
+            // relay one quick retry before the final fresh-route attempt.
             return try await load(.relay)
         }
         let preferRelay = network == .cellular || network == .privateTunnel || active == .relay
@@ -257,7 +307,7 @@ enum DeviceConnection: Sendable {
                     group.cancelAll()
                     if route == .local { reading.relayIssue = relayError }
                     return .success(reading)
-                case .failure(.rejected(401, let detail)) where route == .local:
+                case .failure(.rejected(401, let detail)):
                     group.cancelAll()
                     return .failure(.rejected(401, detail))
                 case .failure(let reason):

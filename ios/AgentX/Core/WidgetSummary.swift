@@ -4,9 +4,9 @@ import Foundation
 // be tested without App Group entitlements. Never share a raw Snapshot.
 extension Snapshot {
     func widgetSummary(at date: Date, pinnedTaskID: String? = nil) -> WidgetSnapshot {
-        let review = tasks.filter { ["awaiting_plan", "awaiting_result", "failed", "delivery_failed"].contains($0.phase) }
+        let review = tasks.filter(\.needsAction)
         let active = tasks.filter {
-            ["research", "planning", "executing", "verifying", "delivering", "merging"].contains($0.phase)
+            ["research", "planning", "executing", "verifying", "delivering", "merging", "recovering"].contains($0.phase)
         }
         let latestMember = active.filter { $0.activity != nil }.max {
             ($0.activity?.startedAt ?? 0) < ($1.activity?.startedAt ?? 0)
@@ -27,8 +27,10 @@ extension Snapshot {
     private func activityRow(for task: WorkItem, pinned: Bool) -> WidgetActivity {
         let project = projects.first { $0.id == task.projectId }?.name ?? ""
         let member = task.activity
+        let phase = task.needsAction && task.canResume
+            ? (task.currentRecovery?.needsTime == true ? "needs_time" : "resumable") : task.phase
         return WidgetActivity(
-            project: Self.shortLabel(project, fallback: "项目"), phase: task.phase,
+            project: Self.shortLabel(project, fallback: "项目"), phase: phase,
             role: member?.roleLabel ?? "", number: member?.number ?? 0, count: member?.count ?? 0,
             title: Self.shortLabel(member?.nickname ?? "", fallback: Self.shortLabel(member?.title ?? "", fallback: "")),
             harness: member.map { Self.tool($0.harness) } ?? "",
