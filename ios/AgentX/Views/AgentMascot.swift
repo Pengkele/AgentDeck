@@ -243,10 +243,10 @@ private enum Job {
 
     init(_ animal: Animal, step: String) {
         switch step {
-        case "survey", "前沿调研": self = .inspect
+        case "survey", "前沿调研", "inspect", "核对已完成的工作": self = .inspect
         case "screen", "评估立项", "review", "审核方案": self = .read
         case "synthesize", "汇总方向", "draft", "制定方案", "report", "总结反馈": self = .notes
-        case "resolve", "协调问题", "rework", "安排返工": self = .adjust
+        case "resolve", "协调问题", "rework", "安排返工", "reconcile", "协调分歧": self = .adjust
         case "execute", "执行方案": self = animal == .pony ? .adjust : .type
         case "verify", "测试验收": self = animal == .panda ? .approve : .inspect
         default:

@@ -5,7 +5,14 @@ from .nicknames import legacy_nickname, nickname
 
 ROLES = {"lead": "负责人", "scout": "调研员", "supervisor": "监督人",
          "executor": "执行人", "acceptor": "验收员", "interpreter": "翻译员"}
-REASONS = {"quota": "额度或频率受限", "connection": "连接失败"}
+REASONS = {"quota": "额度或频率受限", "connection": "连接失败", "format": "未返回完整核验记录"}
+
+
+class Exhausted(RuntimeError):
+    def __init__(self, role, causes):
+        reasons = "、".join(dict.fromkeys(REASONS[cause] for cause in causes))
+        self.kind = next(kind for kind in ("connection", "format", "quota") if kind in causes)
+        super().__init__(f"{ROLES[role]}{reasons}，本轮没有可接手的同岗位成员")
 
 
 def install(db):
@@ -59,9 +66,7 @@ class Rotation:
         current = self.coverage.get((role, seat, step), seat)
         available = [n for n in range(1, len(group) + 1) if (role, n) not in self.unavailable]
         if not available:
-            reasons = "、".join(dict.fromkeys(REASONS[cause] for (r, _), cause in self.unavailable.items()
-                                              if r == role))
-            raise RuntimeError(f"{ROLES[role]}{reasons}，本轮没有可接手的同岗位成员")
+            raise Exhausted(role, [cause for (r, _), cause in self.unavailable.items() if r == role])
         if current in available:
             return current
 

@@ -8,7 +8,7 @@ import subprocess
 import pytest
 import pytest_asyncio
 
-from agentx import delivery, discovery, git_host, service
+from agentx import delivery, discovery, engine, git_host, service
 
 
 REPO = "test-co/Example"
@@ -160,6 +160,11 @@ async def test_approval_and_bound_merge(lab):
         lab.decide(item, "acceptGit")
     await lab.engine.stop()
     await lab.engine.start()
+    # Simulate a crash after the receipt was committed but before the engine
+    # advanced the task. No new request is needed to recover a saved receipt.
+    before = list(lab.requests)
+    await delivery.Delivery(lab.engine, lab.engine._row(item["id"])).finish(False)
+    assert lab.requests == before
     assert lab.decide(item, "mergeGit")["phase"] == "merging"
     with pytest.raises(ValueError):
         lab.decide(item, "mergeGit")
@@ -167,6 +172,9 @@ async def test_approval_and_bound_merge(lab):
     assert result["phase"] == "completed" and result["delivery"]["merged"] == info["commit"]
     assert git(lab.origin, "rev-parse", "dev") == info["commit"]
     assert git(lab.origin, "rev-parse", "main") == lab.base
+    before = list(lab.requests)
+    await delivery.Delivery(lab.engine, lab.engine._row(item["id"])).finish(True)
+    assert lab.requests == before
 
 
 async def test_network_reconciliation(lab):
@@ -177,6 +185,47 @@ async def test_network_reconciliation(lab):
     assert (await lab.settle())["phase"] == "completed"
     assert lab.requests.count("POST") == lab.requests.count("PUT") == 1
     assert lab.steps.count("execute") == 1
+
+
+async def test_durable_recovery_after_unconfirmed_pr_and_merge(lab, monkeypatch):
+    # Both writes succeed at GitHub but the connection remains down longer
+    # than the short retries. Power cycling the service must preserve consent.
+    offline = False
+    real = delivery.GitHub.request
+
+    async def intermittent(client, method, *args, **kwargs):
+        nonlocal offline
+        if offline:
+            raise git_host.Transient("暂时离线")
+        result = await real(client, method, *args, **kwargs)
+        if method in ("POST", "PUT"):
+            offline = True
+            raise git_host.Transient("远端回执丢失")
+        return result
+
+    async def restart(item, stage):
+        nonlocal offline
+        assert item["phase"] == "recovering" and item["recovery"]["stage"] == stage
+        due = item["recovery"]["retryAt"]
+        assert due == item["updatedAt"] + 15 and not item["recovery"]["canResume"]
+        with pytest.raises(ValueError):
+            lab.decide(item, "mergeGit")
+        await lab.engine.stop()
+        offline = False
+        monkeypatch.setattr(engine, "_now", lambda: due)
+        await lab.engine.start()
+        return await lab.settle()
+
+    monkeypatch.setattr(engine, "_now", lambda: 1_800_000_000)
+    monkeypatch.setattr(delivery.GitHub, "request", intermittent)
+    pending = await lab.execute()
+    opened = await restart(pending, "delivering")
+    assert opened["phase"] == "awaiting_result" and "PUT" not in lab.requests
+    assert git(lab.origin, "rev-parse", "dev") == lab.base
+    lab.decide(opened, "mergeGit")
+    result = await restart(await lab.settle(), "merging")
+    assert result["phase"] == "completed" and result["delivery"]["merged"] == pending["delivery"]["commit"]
+    assert lab.steps.count("execute") == lab.requests.count("POST") == lab.requests.count("PUT") == 1
 
 
 
@@ -207,7 +256,8 @@ async def test_refuse_bad_delivery(lab, flag):
         assert item["delivery"]["status"] == "unchanged"
         assert lab.decide(item, "acceptGit")["phase"] == "completed"
     elif flag == "fail_check":
-        assert item["phase"] == "internal_hold" and item["delivery"]["status"] == "blocked"
+        assert item["phase"] == "recovering" and item["recovery"]["stage"] == "verifying"
+        assert not item["delivery"]["passed"] and "commit" not in item["delivery"]
         with pytest.raises(ValueError):
             lab.decide(item, "acceptGit")
     else:
@@ -327,11 +377,14 @@ async def test_stop_misdirected_git_routes(tmp_path, kind):
         await host.check_route(tmp_path)
 
 
-async def test_drop_push_acknowledgement(lab, monkeypatch):
+async def test_drop_ref_and_push_acknowledgements(lab, monkeypatch):
     real = delivery.command
-    pushes = []
+    updates, pushes = [], []
     async def flaky(cwd, *args, **kwargs):
         result = await real(cwd, *args, **kwargs)
+        if args[0] == "update-ref":
+            updates.append(args[2])
+            raise git_host.Transient("引用已写入，但回执丢失")
         if args[0] == "push":
             pushes.append(args[-1])
             raise git_host.Transient("回执丢失")
@@ -340,4 +393,107 @@ async def test_drop_push_acknowledgement(lab, monkeypatch):
     item = await lab.execute()
     assert item["phase"] == "awaiting_result" and len(pushes) == 1
     assert item["delivery"]["pushed"] == item["delivery"]["commit"]
+    assert updates == [item["delivery"]["commit"]]
     assert lab.steps.count("execute") == 1 and lab.requests.count("POST") == 1
+
+
+async def test_recover_branch_and_stale_review_lock(lab):
+    lab.setup("commit")
+    lab.submit()
+    item = await lab.settle()
+    # Simulate a crash between creation of the task ref and switching HEAD.
+    git(lab.directory, "branch", item["delivery"]["branch"], lab.base)
+    lock = lab.directory.parent / "review.index.lock"
+    lock.write_text("stale")
+    lab.decide(item, "approveGit")
+    result = await lab.settle()
+    assert result["phase"] == "awaiting_result" and result["delivery"]["status"] == "committed"
+    assert lab.steps.count("execute") == 1
+    assert lock.read_text() == "stale"
+
+
+async def test_offline_fetch_reuses_guarded_directory(lab, monkeypatch):
+    real, fetches = delivery.command, []
+
+    async def intermittent(cwd, *args, **kwargs):
+        if args[0] == "fetch":
+            fetches.append(cwd)
+            if len(fetches) <= 3:
+                raise git_host.Transient("离线")
+        return await real(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(delivery, "command", intermittent)
+    lab.submit()
+    paused = await lab.settle()
+    assert paused["phase"] == "recovering" and not lab.steps
+    monkeypatch.setattr(engine, "_now", lambda: paused["recovery"]["retryAt"])
+    await lab.engine.tick()
+    assert (await lab.settle())["phase"] == "awaiting_plan"
+    assert len(fetches) == 4 and len(set(fetches)) == 1
+    assert lab.steps.count("draft") == 1 and not lab.requests
+
+
+async def test_pending_commit_rechecks_workspace(lab, monkeypatch):
+    real = delivery.command
+
+    async def interrupted(cwd, *args, **kwargs):
+        result = await real(cwd, *args, **kwargs)
+        if args[0] == "update-ref":
+            (cwd / "app.txt").write_text("external edit")
+            raise git_host.Transient("回执丢失")
+        return result
+
+    monkeypatch.setattr(delivery, "command", interrupted)
+    item = await lab.execute()
+    assert item["phase"] == "delivery_failed" and "发生变化" in item["delivery"]["error"]
+    assert not lab.requests
+    assert git(lab.origin, "branch", "--list", "agentx/*") == ""
+
+
+@pytest.mark.parametrize("diagnostic,expected", [
+    (b"failed: branch agentx/1a401b403, RPC failed; HTTP 503", git_host.Transient),
+    (b"The requested URL returned error: 429", git_host.Transient),
+    (b"send-pack: unexpected disconnect while reading sideband packet", git_host.Transient),
+    (b"fatal: the remote end hung up unexpectedly", git_host.Transient),
+    (b"The requested URL returned error: 403", git_host.GitError),
+    (b"rejected (non-fast-forward) connection closed", git_host.GitError),
+    (b"permission denied, connection closed", git_host.GitError),
+    (b"could not find object 3ad503b6", git_host.GitError),
+])
+def test_git_transport_retry_boundaries(diagnostic, expected):
+    assert type(git_host._git_failure(diagnostic, True)) is expected
+    assert type(git_host._git_failure(diagnostic, False)) is git_host.GitError
+
+
+async def test_pr_creation_lag_and_merge_receipt(tmp_path, monkeypatch):
+    client = git_host.GitHub(REPO, tmp_path)
+    repo = dict(full_name=REPO)
+    state = dict(title="改善连接", branch="agentx/task", commit="a" * 40, base="b" * 40)
+    pull = dict(number=9, state="open", head=dict(repo=repo, ref=state["branch"], sha=state["commit"]),
+                base=dict(repo=repo, ref="dev", sha=state["base"]))
+    calls = []
+
+    async def request(method, path, **kwargs):
+        calls.append(method)
+        if method == "POST":
+            raise git_host._CheckPull("已有 PR")
+        if method == "GET":
+            if not path:
+                return [] if len(calls) == 1 else [pull]
+            return pull
+        assert method == "PUT" and path == "/9/merge"
+        pull.update(merged=True, state="closed", merge_commit_sha="c" * 40)
+        return {}  # A successful merge with an incomplete receipt.
+
+    monkeypatch.setattr(client, "request", request)
+    state["pr"] = await client.pull(state)
+    assert state["pr"] == 9 and calls == ["GET", "POST", "GET"]
+    pull.update(mergeable=None)
+    with pytest.raises(git_host.Transient):
+        await client.merge(state)
+    assert "PUT" not in calls
+    pull.update(mergeable=True)
+    with pytest.raises(git_host.Transient):
+        await client.merge(state)
+    assert await client.merge(state) == "c" * 40
+    assert calls.count("PUT") == 1

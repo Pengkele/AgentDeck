@@ -887,7 +887,8 @@ async def test_mobile_no_inbox_request_for_a_stalled_review(lab):
     cli.replies["review"] = ["REVISE 补测", TimeoutError()]
     service.submit("p", "目标")
     paused = await settle(service)
-    assert paused["phase"] == "internal_hold" and not paused["plan"]
+    assert paused["phase"] == "recovering" and not paused["plan"]
+    assert paused["recovery"]["retryAt"] > 0
     assert "brief" not in paused and not any(s in cli.steps for s in ("execute", "interpret"))
     with pytest.raises(ValueError):
         decide(service, paused, "approve")

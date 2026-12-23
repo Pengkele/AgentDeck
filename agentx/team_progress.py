@@ -88,6 +88,7 @@ def begin(db, row, activity):
 
 
 _WORK = {
+    "inspect": "正在核对中断前完成的改动",
     "interpret": "正在把团队结论整理成简报", "reconcile": "正在核对反复出现的分歧和可行解法",
     "survey": "正在调研项目和前沿资料", "synthesize": "正在汇总候选方向",
     "screen": "正在评估是否立案", "draft": "正在制定方案和验收标准",
@@ -113,6 +114,9 @@ def _outcome(step, answer):
     if step == "report":
         return "done", "已向用户提交任务反馈", None, None
     action = answer["action"]
+    if step == "inspect":
+        detail = {"done": "已核对现有改动", "retry": "已定位待补部分", "stop": "正在核实阻碍"}[action]
+        return "blocked" if action == "stop" else "done", detail, None, None
     blocked = action in {"decline", "revise", "blocked", "stop"}
     summary = {
         "suggest": "已提出候选方向", "skip": "本轮没有合适的候选方向",
@@ -220,7 +224,10 @@ def snapshot(db, row, activity, usage):
                     state = "skipped"
                     detail = f"{cause}，由{rotation.name(role, replacement)}接替"
                 else:
-                    state, detail = "failed", f"{cause}，本轮暂停"
+                    if row["phase"] == "recovering":
+                        state, detail = "queued", f"{cause}，等待重连"
+                    else:
+                        state, detail = "failed", f"{cause}，本轮暂停"
                 step = interrupted_step
                 assigned = interrupted
             elif state == "working":

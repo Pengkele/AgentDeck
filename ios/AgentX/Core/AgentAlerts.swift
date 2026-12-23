@@ -2,6 +2,23 @@ import Foundation
 import UserNotifications
 import WidgetKit
 
+extension WorkItem {
+    var notificationTitle: String? {
+        if phase == "recovering" { return nil }
+        if canResume, let recovery = currentRecovery {
+            return recovery.needsTime ? "工作时长已用完，可续时继续" : "任务可从上次进度继续"
+        }
+        switch phase {
+        case "awaiting_plan": return "有新方案待审核"
+        case "awaiting_result": return "任务完成，等待验收"
+        case "delivery_failed": return "Git 交付需要处理"
+        case "completed" where delivery?.status == "merged": return "已合并到 dev"
+        case "failed": return "任务需要处理"
+        default: return nil
+        }
+    }
+}
+
 final class AgentAlerts: NSObject, UNUserNotificationCenterDelegate {
     @MainActor private static let shared = AgentAlerts()
     @MainActor private weak var store: AgentStore?
@@ -43,15 +60,9 @@ final class AgentAlerts: NSObject, UNUserNotificationCenterDelegate {
         remove(deviceID: new.deviceId, tasks: changed + old.tasks.filter { !current.contains($0.id) })
         guard enabled else { return }
         for task in changed {
+            guard let title = task.notificationTitle else { continue }
             let content = UNMutableNotificationContent()
-            switch task.phase {
-            case "awaiting_plan": content.title = "有新方案待审核"
-            case "awaiting_result": content.title = "任务完成，等待验收"
-            case "delivery_failed": content.title = "Git 交付需要处理"
-            case "completed" where task.delivery?.status == "merged": content.title = "已合并到 dev"
-            case "failed": content.title = "任务需要处理"
-            default: continue
-            }
+            content.title = title
             // Keep prompts, plans, results and file paths off the lock screen.
             let project = new.projects.first { $0.id == task.projectId }?.name
             content.body = [new.name, project].compactMap { $0 }.joined(separator: " · ")

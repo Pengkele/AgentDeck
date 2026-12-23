@@ -23,9 +23,9 @@ concurrency:
 
 jobs:
   iphone:
-    # Exercise both simulator architectures. Use the separate Intel pool for
-    # dev pushes so an arm64 backlog does not block development checks.
-    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && 'macos-15-intel' || 'macos-15' }}
+    # Run PRs and the dev branch on Intel so they can validate the same tree
+    # while the arm64 pool handles feature, main and release pushes.
+    runs-on: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 35
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"

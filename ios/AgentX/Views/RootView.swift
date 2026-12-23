@@ -190,7 +190,7 @@ struct DeviceMenu: View {
             .foregroundStyle(AXPalette.ink)
         }
         .accessibilityLabel("切换电脑")
-        .accessibilityValue(store.isOnline ? "在线" : "离线")
+        .accessibilityValue(store.isOnline ? "在线" : (store.isReconnecting ? "重连中" : "离线"))
     }
 }
 
@@ -200,9 +200,9 @@ struct ConnectionNote: View {
     var body: some View {
         if !store.canWrite {
             HStack(spacing: 12) {
-                if store.isRefreshing && store.snapshot == nil {
+                if store.isReconnecting || (store.isRefreshing && store.snapshot == nil) {
                     ProgressView()
-                    Text("正在同步")
+                    Text(store.snapshot == nil ? "正在同步" : "正在重连 · 显示上次同步内容")
                 } else {
                     Image(systemName: store.isOnline ? "lock" : "wifi.slash")
                     VStack(alignment: .leading, spacing: 3) {
@@ -240,10 +240,12 @@ extension Snapshot {
 }
 
 extension WorkItem {
-    var needsAction: Bool { ["awaiting_plan", "awaiting_result", "failed", "delivery_failed"].contains(phase) }
-    var closed: Bool { ["completed", "cancelled"].contains(phase) }
     var date: Date { Date(timeIntervalSince1970: TimeInterval(updatedAt)) }
     var status: String {
+        if phase == "recovering" { return "自动恢复中" }
+        if canResume, let recovery = currentRecovery {
+            return recovery.needsTime ? "待续时" : "可继续"
+        }
         switch phase {
         case "research": return "前沿调研中"
         case "planning": return (reviewPass ?? 1) > 1 ? "内部复核 · 第 \(reviewPass ?? 1) 次" : "制定方案中"
@@ -262,6 +264,8 @@ extension WorkItem {
         }
     }
     var statusColor: Color {
+        if phase == "recovering" { return AXPalette.accent }
+        if canResume { return AXPalette.caution }
         switch phase {
         case "failed", "delivery_failed": return AXPalette.danger
         case "awaiting_result", "completed": return AXPalette.success

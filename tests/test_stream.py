@@ -4,6 +4,7 @@ import asyncio
 import base64
 from contextlib import asynccontextmanager
 import json
+import socket
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -514,10 +515,137 @@ async def test_backoff_idle_timeout_and_diagnostics(tmp_path, monkeypatch):
         return {}
 
     async def sleep(delay):
-        assert worker.status == "offline" and TOKEN not in worker.last_error
+        assert worker.status == ("offline" if delays else "waiting")
+        assert TOKEN not in worker.last_error
         delays.append(delay)
 
     monkeypatch.setattr(stream, "_receive", receive)
     monkeypatch.setattr(stream.asyncio, "sleep", sleep)
     await worker.run()
-    assert delays == [1, 2, 4, 8, 8, 8]
+    assert delays == [1, 2, 4, 4, 4, 4]
+
+
+def test_long_poll_enables_tcp_keepalive():
+    with stream._socket((socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ())) as sock:
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+
+
+def test_single_disconnect_reconnects_but_persistent_loss_is_reported(tmp_path, monkeypatch):
+    worker = host(tmp_path)
+    now = [20]
+    monkeypatch.setattr(stream.time, "monotonic", lambda: now[0])
+    worker._report(1, "online")
+    worker._failure(3, aiohttp.ServerDisconnectedError())
+    worker._failure(2, TimeoutError(TOKEN))  # stale receipt
+    assert worker.status == "online" and not worker.last_error
+    worker._report(4, "online")
+    worker._failure(5, relay._SiteError(503))
+    assert worker.status == "online" and not worker.last_error
+    now[0] += 16
+    worker._age()
+    assert worker.status == "waiting"  # one failure and no subsequent evidence
+    worker._failure(6, OSError(TOKEN))
+    assert worker.status == "offline" and TOKEN not in worker.last_error
+    worker._report(7, "online")
+    worker._failure(8, relay._SiteError(403))
+    assert worker.status == "offline" and "授权" in worker.last_error
+
+
+async def test_failure_on_secondary_slot_does_not_take_primary_offline(tmp_path, monkeypatch):
+    worker = host(tmp_path)
+    worker._report(-1, "online")
+    monkeypatch.setattr(stream.time, "time", lambda: 1200)
+
+    async def receive(client, key, slot):
+        if slot == 1:
+            raise relay._SiteError(429)
+        await asyncio.Future()
+
+    async def pause(delay):
+        assert delay == 1 and worker.status == "online" and not worker.last_error
+        worker.stop()
+
+    monkeypatch.setattr(stream, "_receive", receive)
+    monkeypatch.setattr(stream.asyncio, "sleep", pause)
+    await asyncio.wait_for(worker.run(), 2)
+
+
+async def test_stalled_inbox_body_is_not_a_normal_idle_poll(tmp_path, monkeypatch):
+    class Partial(Response):
+        async def iter_chunked(self, size):
+            yield b'{"id":'
+            raise TimeoutError
+
+    monkeypatch.setattr(aiohttp.ClientSession, "get", lambda *args, **kwargs: Partial(b""))
+    async with relay._client() as client:
+        with pytest.raises(aiohttp.ClientPayloadError):
+            await stream._receive(client, host(tmp_path)._seed, 1)
+
+
+async def test_reply_can_reconnect_without_reissuing_command(tmp_path, monkeypatch):
+    worker = host(tmp_path)
+    sends, commands = [], []
+
+    async def forward(token, method, path, body):
+        commands.append((method, path))
+        return 200, b'{"ok":true}'
+
+    def post(client, url, **kwargs):
+        sends.append((url, kwargs["data"]))
+        assert kwargs["proxy"] == PROXY and not kwargs["allow_redirects"]
+        assert kwargs["timeout"].connect == 5
+        if len(sends) == 1:
+            raise aiohttp.ServerDisconnectedError()
+        return Response(b"transfer complete", content_type="text/plain")
+
+    monkeypatch.setattr(worker, "_forward", forward)
+    monkeypatch.setattr(aiohttp.ClientSession, "post", post)
+    item = envelope(worker, method="POST", path="/v1/refresh")
+    async with relay._client() as client:
+        for _ in range(2):
+            await worker._deliver(client, item, asyncio.Semaphore(0))
+    assert commands == [("POST", "/v1/refresh")]
+    assert len(sends) == 2 and sends[0] == sends[1]
+    assert worker.status == "online" and not worker.last_error
+
+
+async def test_heartbeat_bypasses_slow_refresh_but_never_overtakes_revoke(tmp_path, monkeypatch):
+    worker = host(tmp_path)
+    active, release = asyncio.Event(), asyncio.Event()
+    calls, receipts = [], []
+
+    async def forward(token, method, path, body):
+        calls.append((method, path))
+        if path == "/v1/refresh":
+            active.set()
+            await release.wait()
+            raise OSError(TOKEN)
+        return 200, b"{}"
+
+    async def reply(client, key, ident, box):
+        receipts.append(answer(worker, ident, box)[0])
+
+    async def request(method, path):
+        item = envelope(worker, str(uuid4()), method=method, path=path)
+        await worker._deliver(None, item, asyncio.Semaphore(0))
+
+    monkeypatch.setattr(worker, "_forward", forward)
+    monkeypatch.setattr(stream, "_reply", reply)
+    refresh = asyncio.create_task(request("POST", "/v1/refresh"))
+    try:
+        await asyncio.wait_for(active.wait(), 2)
+        await asyncio.wait_for(request("GET", "/v1/state"), 2)
+        await asyncio.wait_for(request("GET", f"/v1/tasks/{IDENT}/team"), 2)
+        assert receipts == [200, 200] and worker.status == "online"
+        revoke = asyncio.create_task(request("DELETE", "/v1/pair"))
+        await asyncio.sleep(0)
+        late = asyncio.create_task(request("GET", "/v1/state"))
+        await asyncio.sleep(0)
+        assert not late.done() and not revoke.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(refresh, 2)
+    await asyncio.wait_for(asyncio.gather(revoke, late), 2)
+    assert calls == [("POST", "/v1/refresh"), ("GET", "/v1/state"),
+                     ("GET", f"/v1/tasks/{IDENT}/team"), ("DELETE", "/v1/pair")]
+    assert receipts == [200, 200, 502, 200] and not worker.last_error

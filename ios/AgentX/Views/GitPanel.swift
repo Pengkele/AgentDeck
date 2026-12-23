@@ -5,6 +5,7 @@ struct GitPanel: View {
     let phase: String
 
     private var flag: String {
+        if phase == "recovering" { return "等待恢复" }
         if phase == "delivery_failed" { return "需处理" }
         if phase == "cancelled" { return "任务已取消" }
         if phase == "failed" { return "已中断" }

@@ -158,6 +158,53 @@ struct WorkItem: Codable, Hashable, Identifiable, Sendable {
     var delivery: GitDelivery? = nil
     var brief: DecisionBrief? = nil
     var reviewPass: Int? = nil
+    var recovery: TaskRecovery? = nil
+
+    // Only the host can offer recovery. Never infer permission from a stale
+    // report, or mistake a scheduled retry for a new decision.
+    var currentRecovery: TaskRecovery? {
+        switch phase {
+        case "recovering", "internal_hold", "failed": return recovery
+        default: return nil
+        }
+    }
+
+    var needsAction: Bool {
+        if phase == "recovering" { return false }
+        if canResume { return true }
+        return ["awaiting_plan", "awaiting_result", "failed", "delivery_failed"].contains(phase)
+    }
+
+    var canResume: Bool {
+        guard let recovery = currentRecovery, recovery.canResume else { return false }
+        return ["research", "planning", "executing", "verifying"].contains(recovery.stage)
+    }
+
+    var closed: Bool { ["completed", "cancelled"].contains(phase) }
+}
+
+struct TaskRecovery: Codable, Hashable, Sendable {
+    var stage: String
+    var reason: String
+    var retryAt: Int?
+    var canResume: Bool
+    var needsTime: Bool
+
+    var stageLabel: String {
+        switch stage {
+        case "research": return "前沿调研"
+        case "planning": return "制定方案"
+        case "executing": return "执行方案"
+        case "verifying": return "测试验收"
+        case "delivering": return "代码交付"
+        case "merging": return "合并到 dev"
+        default: return "当前任务"
+        }
+    }
+
+    var retryDate: Date? {
+        retryAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+    }
 }
 
 struct TaskTokenUsage: Codable, Hashable, Sendable {
@@ -202,6 +249,8 @@ struct TaskActivity: Codable, Hashable, Sendable {
         case "review": return "审核方案"
         case "execute": return "执行方案"
         case "resolve": return "协调问题"
+        case "inspect": return "核对已完成的工作"
+        case "reconcile": return "协调分歧"
         case "verify": return "测试验收"
         case "rework": return "安排返工"
         case "report": return "总结反馈"

@@ -162,10 +162,11 @@ async def _read(response, limit):
     return bytes(data)
 
 
-def _client():
+def _client(*, connector=None):
     return aiohttp.ClientSession(
         cookie_jar=aiohttp.DummyCookieJar(), trust_env=False, auto_decompress=False,
         headers={"Accept-Encoding": "identity"}, timeout=aiohttp.ClientTimeout(total=15),
+        connector=connector,
     )
 
 
@@ -273,42 +274,54 @@ class _Endpoint:
             return response.status, result
 
     async def _process(self, item) -> tuple[str, str, int] | None:
+        result, diagnostic = await self._exchange(item)
+        if diagnostic is not None:
+            self.last_error = diagnostic
+        return result
+
+    async def _exchange(self, item) -> tuple[tuple[str, str, int] | None, str | None]:
+        # Keep errors scoped to this exchange. Concurrent readers may finish
+        # while another request is awaiting its local response or receipt.
         if self._stop.is_set():
-            return
+            return None, None
         received = int(time.time())
         try:
             ident, expires, token, method, path, body = self._request(item)
         except (InvalidTag, ValueError, TypeError, KeyError, RecursionError):
-            return
+            return None, None
         # Even a stale request gets at most one encrypted error. Never put an
         # already ancient deadline in the replay cache where it could be purged.
         if expires > received + 90:
-            self.last_error = "请同步手机和电脑时间"
-            return
+            return None, "请同步手机和电脑时间"
+        return await self._dispatch(method, path, token, body, ident, received, expires)
+
+    async def _dispatch(self, method, path, token, body, ident, received, expires):
+        if self._stop.is_set():
+            return None, None
         if not await asyncio.to_thread(_reserve, self._db, ident, max(received, expires)):
-            return
+            return None, None
         now = int(time.time())
         if self._stop.is_set() or expires > now + 90:
-            return
+            return None, None
         if expires < max(received, now):
-            self.last_error = _EXPIRED
+            diagnostic = _EXPIRED
             status, data = 408, json.dumps({"code": "request_expired", "error": _EXPIRED}).encode()
         else:
-            self.last_error = ""
+            diagnostic = ""
             try:
                 status, data = await self._forward(token, method, path, body)
             except _Oversized:
-                self.last_error = "本机回复过大"
+                diagnostic = "本机回复过大"
                 status, data = 413, '{"error":"数据过大，请改用直连同步"}'.encode()
             except (aiohttp.ClientError, ValueError, OSError) as exc:
-                self.last_error = ("本机证书校验失败" if isinstance(exc, aiohttp.ServerFingerprintMismatch)
-                                   else "本机服务未响应")
+                diagnostic = ("本机证书校验失败" if isinstance(exc, aiohttp.ServerFingerprintMismatch)
+                              else "本机服务未响应")
                 status, data = 502, '{"error":"电脑未能确认操作结果，请刷新后核对"}'.encode()
         if method == "DELETE" and 200 <= status < 300:
             self.stop()
         result = json.dumps({"status": status, "body": _encode(data)}, separators=(",", ":"))
         answer = self._codec.seal("response", ident, result.encode())
-        return ident, answer, status
+        return (ident, answer, status), diagnostic
 
 
 class Relay(_Endpoint):

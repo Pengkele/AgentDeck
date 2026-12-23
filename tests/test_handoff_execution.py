@@ -190,7 +190,7 @@ async def test_rework_uses_frozen_tools_after_codex_to_claude_handoff(project):
     assert all("能力不足" in call.prompt and "blocked" in call.prompt for call in p.runs)
 
 
-async def test_no_available_executor_at_rework_can_stop_and_report(project, monkeypatch):
+async def test_no_available_executor_at_rework_waits_without_reporting_completion(project, monkeypatch):
     p = project
     p.reject = 1
     p.rework = dict(action="stop", text="没有可执行复测的成员")
@@ -207,15 +207,15 @@ async def test_no_available_executor_at_rework_can_stop_and_report(project, monk
     await p.begin()
     p.approve()
     final = await p.settled()
-    assert final["phase"] == "internal_hold" and final["report"].startswith("执行受阻")
-    assert len(p.runs) == 4 and [stage for stage, _ in p.events[-3:]] == ["verify", "rework", "report"]
-    fix, report = [data for _, data in p.events[-2:]]
+    assert final["phase"] == "recovering" and not final["report"]
+    assert final["recovery"]["stage"] == "verifying" and final["recovery"]["retryAt"]
+    assert len(p.runs) == 4 and [stage for stage, _ in p.events[-2:]] == ["verify", "rework"]
+    fix = p.events[-1][1]
     rows = fix["executorCapabilities"]
     assert len(rows) == 4 and all(not row["available"] and row["actor"] is None for row in rows)
-    assert report["blocked"] == p.rework["text"]
-    assert "executorCapabilities" not in report
-    for key in ("approved", "work", "evidence", "reviewers"):
-        assert fix[key] == report[key]
+    assert fix["approved"]["workers"] == p.assignments
+    assert fix["evidence"][0][0].startswith("FAIL 1 ")
+    assert all(step != "report" for step, _ in p.events)
 
 
 async def test_maximum_size_same_role_failure_is_finite_without_crossing_roles(project):
@@ -225,13 +225,14 @@ async def test_maximum_size_same_role_failure_is_finite_without_crossing_roles(p
     await p.begin()
     p.approve()
     task = await p.settled()
-    assert task["phase"] == "failed" and "同岗位" in task["report"] and "部分修改" in task["report"]
+    assert task["phase"] == "recovering" and "同岗位" in task["recovery"]["reason"]
+    assert task["recovery"]["stage"] == "executing" and task["recovery"]["retryAt"]
     assert len(p.runs) == 32 and len(set(r.binding["model"] for r in p.runs)) == 32
     assert not p.writes and not any(k == "verify" for k, _ in p.events)
     assert all(m["state"] != "working" for m in (await p.members()).values())
-    p.engine.decide(p.tid, task["revision"], "retry")
-    next_plan = await p.settled()
-    assert next_plan["phase"] == "awaiting_plan" and len(p.runs) == 32
+    with pytest.raises(ValueError):
+        p.engine.decide(p.tid, task["revision"], "retry")
+    assert task["plan"] == p.plan["plan"] and len(p.runs) == 32
 
 
 async def test_avoid_a_second_cli_call_after_cancel_even_on_late_provider_failure(project):
