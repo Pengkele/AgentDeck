@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from . import decisions, delivery, git_host, handoff, prompts, team_progress
+from . import decisions, delivery, git_host, handoff, prompts, recovery, team_progress
 from .availability import Unavailable, has_peer, network_failure
 from .coordination import Coordination
 from .feedback import evidence_summary
@@ -115,6 +115,7 @@ class Engine:
         self._path, self._runner = db_path, runner
         self._started = False
         self._jobs = {}
+        self._deadlines = {}
         self._activities = {}
         self._db = self._connect()
 
@@ -142,6 +143,7 @@ class Engine:
             handoff.install(conn)
             delivery.install(conn)
             decisions.install(conn)
+            recovery.install(conn)
             return conn
         except Exception:
             conn.close()
@@ -246,6 +248,10 @@ class Engine:
     def _public(self, row):
         result = {key: row[key] for key in _PUBLIC}
         result.update(decisions.public(self._db, row))
+        if self.mobile_workflow and (info := recovery.public(self._db, row)):
+            result["recovery"] = info
+            if row["phase"] == "failed" and info["canResume"]:
+                result["report"] = result["report"].removesuffix("重试需重新审批方案。")
         if "同岗位接替" in row["plan"] or "同岗位接替" in row["report"]:
             rotation = handoff.Rotation(self._db, row)
             for field in ("plan", "report"):
@@ -274,9 +280,13 @@ class Engine:
             return
         if self._db is None:
             self._db = self._connect()
-        # Unknown side effects after a crash. Never replay an interrupted CLI invocation.
+        # Only resume a job with a durable cursor. An interrupted writer must
+        # be inspected before a further write can be authorized.
         for row in self._db.execute("SELECT * FROM ax_tasks WHERE running=1").fetchall():
-            self._fail(row["id"], "服务曾意外中断")
+            if self.mobile_workflow and recovery.read(self._db, row):
+                self._defer(row["id"], "restart")
+            else:
+                self._fail(row["id"], "服务曾意外中断")
         self._started = True
         await self.tick()
 
@@ -401,7 +411,7 @@ class Engine:
         self._launch(row)
         return self._public(row)
 
-    def _change(self, row, phase, **fields):
+    def _change(self, row, phase, *, continuation=None, **fields):
         # Callers supply only internal column names. Revisions serialize phone decisions.
         fields.update(phase=phase, updatedAt=_now(), revision=row["revision"] + 1)
         columns = ", ".join(f"{key}=?" for key in fields)
@@ -412,7 +422,45 @@ class Engine:
             )
             if not result.rowcount:
                 raise ValueError("任务已更新，请刷新后再操作")
+            if continuation:
+                recovery.save(self._db, row, *continuation)
+                if phase in _ACTIVE:
+                    recovery.reopen(self._db, row)
+            elif phase in (*_CLOSED, "awaiting_plan", "awaiting_result", "delivery_failed") or "round" in fields:
+                self._db.execute("DELETE FROM ax_resume WHERE taskId=?", (row["id"],))
+            elif phase in _ACTIVE:
+                self._db.execute("UPDATE ax_resume SET stage=? WHERE taskId=? AND round=?",
+                                 (phase, row["id"], row["round"]))
         return self._row(row["id"])
+
+    def _resume(self, row, *, manual):
+        stage, progress, seconds = recovery.prepare(self._db, row, manual=manual)
+        if stage not in _ACTIVE:
+            raise ValueError("无效的恢复阶段")
+        saved = recovery.read(self._db, row)
+        previous = (saved["reason"], saved["streak"]) if saved else ("", 0)
+        return self._change(row, stage, running=0, remaining=seconds,
+                            continuation=(stage, progress, *previous),
+                            **({} if stage in _GIT_ACTIVE else {"report": ""}))
+
+    def _defer(self, task_id, code):
+        row = self._row(task_id)
+        if row["phase"] not in _ACTIVE:
+            return
+        seconds = self._seconds_left(row)
+        if not seconds and row["phase"] not in _GIT_ACTIVE:
+            code = "budget"
+        saved = recovery.read(self._db, row)
+        progress = json.loads(saved["progress"]) if saved else {}
+        streak, due = recovery.scheduled(self._db, row, code, _now())
+        self._change(row, "recovering" if due else "internal_hold", running=0, remaining=seconds,
+                     continuation=(row["phase"], progress, code, streak, due))
+
+    def _seconds_left(self, row):
+        deadline = self._deadlines.get(row["id"])
+        if deadline is None:
+            return max(0, row["remaining"])
+        return max(0, deadline - asyncio.get_running_loop().time())
 
     def decide(self, task_id, revision, action, note=""):
         row = self._row(task_id)
@@ -429,6 +477,8 @@ class Engine:
             row = self._change(row, "cancelled", running=0)
             if task_id in self._jobs:
                 self._jobs[task_id][1].cancel()
+        elif action == "resume" and self.mobile_workflow:
+            row = self._resume(row, manual=True)
         elif phase == "awaiting_plan" and action == ("approveGit" if managed else "approve"):
             row = self._change(row, "executing")
             team_progress.queue_checks(self._db, row)
@@ -483,6 +533,19 @@ class Engine:
     async def tick(self):
         if not self._started:
             return
+        if self.mobile_workflow:
+            # Persist active time without changing the decision revision. A
+            # crash loses at most one tick. A powered-off PC spends no time.
+            if self._deadlines:
+                now = asyncio.get_running_loop().time()
+                with self._db:
+                    self._db.executemany("UPDATE ax_tasks SET remaining=? WHERE id=? AND running=1",
+                                         [(max(0, end - now), key) for key, end in self._deadlines.items()])
+            for row in self._db.execute("""
+                SELECT t.* FROM ax_tasks t JOIN ax_resume r ON t.id=r.taskId AND t.round=r.round
+                WHERE t.phase='recovering' AND t.running=0 AND r.retryAt<=?
+            """, (_now(),)).fetchall():
+                self._resume(row, manual=False)
         due = self._db.execute("SELECT * FROM ax_projects WHERE due<=?", (_now(),)).fetchall()
         for project in due:
             if not self._occupied(project["id"], project["cwd"]):
@@ -515,7 +578,11 @@ class Engine:
             self._change(row, "delivery_failed", running=0)
         elif row["phase"] in _ACTIVE:
             warning = "可能已写入部分修改，请先核对工作区。" if row["phase"] in ("executing", "verifying") else ""
-            self._change(row, "failed", running=0, report=f"{reason}。{warning}重试需重新审批方案。")
+            if self.mobile_workflow and recovery.read(self._db, row):
+                self._change(row, "failed", running=0, remaining=self._seconds_left(row),
+                             report=f"{reason}。{warning}")
+            else:
+                self._change(row, "failed", running=0, report=f"{reason}。{warning}重试需重新审批方案。")
 
     async def _run(self, row):
         task_id = row["id"]
@@ -526,38 +593,59 @@ class Engine:
                 """, (task_id, row["revision"]))
                 if not acquired.rowcount:
                     return
+                if self.mobile_workflow and not recovery.read(self._db, row):
+                    recovery.save(self._db, row, row["phase"], {})
             if row["phase"] not in _GIT_ACTIVE:
                 deadline = asyncio.get_running_loop().time() + row["remaining"]
+                self._deadlines[task_id] = deadline
                 async with asyncio.timeout_at(deadline):
                     job = _Round(self, row, deadline)
                     await job.run()
                     row = job.row
+                self._deadlines.pop(task_id, None)
             if row["phase"] in _GIT_ACTIVE:
                 merge = row["phase"] == "merging"
                 async with asyncio.timeout(360):
                     await delivery.Delivery(self, row).finish(merge)
                 self._change(row, "completed" if merge else "awaiting_result", running=0)
         except asyncio.CancelledError:
-            self._fail(task_id, "服务中断")
+            if self.mobile_workflow:
+                self._defer(task_id, "restart")
+            else:
+                self._fail(task_id, "服务中断")
             raise
+        except recovery.Defer as error:
+            self._defer(task_id, error.code)
         except TimeoutError:
             current = self._row(task_id)
-            if (current["phase"] == "planning"
+            if self.mobile_workflow:
+                self._defer(task_id, "git" if current["phase"] in _GIT_ACTIVE else "timeout")
+            elif (current["phase"] == "planning"
                     and decisions.public(self._db, current).get("reviewPass", 0) > 1):
                 self._change(current, "internal_hold", running=0)
             else:
                 self._fail(task_id, "工作已超时")
         except prompts.InvalidReply as error:
-            current = self._row(task_id)
-            if current["phase"] in ("planning", "verifying") and self.mobile_workflow:
-                self._change(current, "internal_hold", running=0)
+            if self.mobile_workflow:
+                self._defer(task_id, "format")
+            else:
+                self._fail(task_id, str(error)[:400])
+        except git_host.Transient as error:
+            if self.mobile_workflow:
+                self._defer(task_id, "git")
             else:
                 self._fail(task_id, str(error)[:400])
         except RuntimeError as error:
-            self._fail(task_id, str(error)[:400])
+            if self.mobile_workflow and str(error) in (
+                    "未收到完整的代理回复", "本机命令行通信失败", "命令行调用失败，请检查本机登录、版本和网络"):
+                self._defer(task_id, "connection")
+            else:
+                self._fail(task_id, str(error)[:400])
         except Exception as exc:
             logging.warning("Unexpected error coordinating task %s (%s)", task_id, type(exc).__name__)
             self._fail(task_id, "协调任务时出错")
+        finally:
+            self._deadlines.pop(task_id, None)
 
 
 class _Round:
@@ -565,6 +653,9 @@ class _Round:
 
     def __init__(self, engine, row, deadline):
         self.engine, self.row, self.deadline = engine, row, deadline
+        self.resilient = engine.mobile_workflow
+        saved = recovery.read(engine._db, row) if self.resilient else None
+        self.progress = json.loads(saved["progress"]) if saved else {}
         self.config = json.loads(row["config"])
         self.git = delivery.Delivery(engine, row) if self.config.get("gitDelivery") else None
         self.members = team_progress.roster(self.config)
@@ -598,18 +689,47 @@ class _Round:
         self._guard()
         self.row = self.engine._change(self.row, phase, **fields)
 
+    def _checkpoint(self):
+        """Commit a write intent *before* launch and its result before moving on."""
+        self._guard()
+        with self.engine._db as db:
+            db.execute("UPDATE ax_resume SET progress=? WHERE taskId=? AND round=?",
+                       (_encode(self.progress), self.row["id"], self.row["round"]))
+            db.execute("UPDATE ax_tasks SET remaining=? WHERE id=?",
+                       (self._remaining(), self.row["id"]))
+
+    def _defer(self, reason):
+        self._checkpoint()
+        raise recovery.Defer(reason)
+
     async def _ask(self, step, role, number=1, **context):
         # One logical duty can be served by several successive CLI sessions.
         # Never change its role, instructions, task revision or deadline.
         while True:
             self._guard()
-            actor = self.rotation.choose(self.members, role, number, step)
+            try:
+                actor = self.rotation.choose(self.members, role, number, step)
+            except handoff.Exhausted as exc:
+                if not self.resilient:
+                    raise
+                self._defer(exc.kind)
             try:
                 answer = await self._invoke(step, role, number, actor, context)
+            except prompts.InvalidReply:
+                if not context.get("checkNumbers"):
+                    raise
+                # A full reply, format correction and focused batch all
+                # failed. Retire this verifier for now, never record a vote.
+                self._guard()
+                self.rotation.record(self.engine._db, role, number, actor, step, "format")
+                raise
             except Unavailable as exc:
                 self._guard()
                 self.rotation.record(self.engine._db, role, number, actor, step, exc.kind)
                 await asyncio.sleep(0)  # Pending cancellation wins before another process starts.
+                if context.get("checkNumbers"):
+                    # The substitute must verify every batch independently.
+                    raise
                 continue
             if actor != number:
                 self.rotation.record(self.engine._db, role, number, actor, step, "served")
@@ -649,12 +769,17 @@ class _Round:
             try:
                 available = any(n != actor and (role, n) not in self.rotation.unavailable
                                 for n in range(1, len(self.members[role]) + 1))
+                timeout = self._remaining()
+                if self.resilient:
+                    # A hung CLI shouldn't spend the entire multi-hour project budget.
+                    timeout = min(timeout, 2700 if step == "execute" else 1200)
                 with has_peer.set(available):
-                    result = await self.engine._runner(
-                        role=role, binding={key: binding[key] for key in ("harness", "model", "effort")},
-                        cwd=workspace, project_id=self.row["projectId"],
-                        prompt=message, timeout=self._remaining(),
-                    )
+                    async with asyncio.timeout(timeout):
+                        result = await self.engine._runner(
+                            role=role, binding={key: binding[key] for key in ("harness", "model", "effort")},
+                            cwd=workspace, project_id=self.row["projectId"],
+                            prompt=message, timeout=timeout,
+                        )
             except ConnectionError as exc:
                 if not network_failure(exc):
                     raise RuntimeError("本机命令行通信失败") from None
@@ -663,7 +788,7 @@ class _Round:
             self.engine._record_task_tokens(task_id, role, actor, binding, result.get("tokens"))
             self._guard()  # Ignore a late reply even if the runner swallowed cancellation.
             count = len(self.plan["checks"]) if step == "verify" else self.workers
-            answer = prompts.parse(step, result.get("text"), count)
+            answer = prompts.parse(step, result.get("text"), count, check_numbers=data.get("checkNumbers"))
             return answer
         except Unavailable as exc:
             # Some clients report partial usage on an interrupted stream.
@@ -688,9 +813,11 @@ class _Round:
             if self.git:
                 await self.git.prepare()
             await self._plan()
-        elif self.row["phase"] == "executing":
+        elif self.row["phase"] == "executing" or (self.resilient and self.row["phase"] == "verifying"):
             if self.git:
                 await self.git.begin()
+            if self.resilient:
+                team_progress.queue_checks(self.engine._db, self.row)
             await self._execute()
         else:
             raise RuntimeError("阶段异常，已停止执行")
@@ -735,7 +862,22 @@ class _Round:
             if not self.engine.mobile_workflow:
                 raise
             self._guard()
-            return await self._ask(step, role, number, formatRetry=True, **context)
+            try:
+                return await self._ask(step, role, number, formatRetry=True, **context)
+            except prompts.InvalidReply:
+                if step != "verify":
+                    raise
+            # Keep the entire approved plan, with original numbering. A
+            # partially returned batch can never stand in for the whole set.
+            while True:
+                rows = []
+                try:
+                    for group in prompts.verify_groups(self.plan):
+                        rows.extend(await self._ask(step, role, number, formatRetry=True,
+                                                    checkNumbers=group, **context))
+                except (Unavailable, prompts.InvalidReply):
+                    continue  # _ask retires that actor before returning here.
+                return rows
 
     async def _brief(self, stage, passes, discussion, conclusion):
         if "interpreter" not in self.members:
@@ -759,33 +901,57 @@ class _Round:
         decisions.record(self.engine._db, self.row, brief=dict(stage=stage, passes=passes, **brief))
 
     async def _plan(self):
+        # The candidate and its votes are one private checkpoint. A draft
+        # change invalidates every vote, including those of substitute actors.
+        state = self.progress.setdefault("planning", {}) if self.resilient else {}
+        self.plan = state.get("draft", self.plan)
+        discussion = decisions.Discussion(state.get("discussion"))
+
+        def feedback(votes):
+            coverage = {(role, n, "review"): vote["actor"]
+                        for (role, n), vote in zip(self.reviewers, votes, strict=True)}
+            return self.coord.objections(votes, coverage)
+
         objections, sources = [], []
+        if "priorVotes" in state:
+            objections, sources, self.previous_objections = feedback(state["priorVotes"])
         prior = json.loads(self.row["previous"])
         if "report" in prior:
             prior["report"] = _short(prior["report"], 18000)
         context = dict(workerCount=self.workers, executors=self.config["executors"],
                        budgetMinutes=self.config["minutes"], priorRound=prior)
-        discussion = decisions.Discussion()
-        for attempt in range(1, decisions.PLAN_PASSES + 1):
+        while True:
             self._guard()
+            attempt = discussion.passes + 1
             decisions.record(self.engine._db, self.row, passes=attempt)
-            followup = discussion.followup()
-            if attempt in (4, 7):
-                # A separate read-only session diagnoses the impasse, never
-                # casts a vote. The resulting draft needs a fresh full review.
-                try:
-                    memo = await self._ask("reconcile", "lead", draft=self.plan,
-                                           objections=objections, objectionSources=sources, **followup)
-                    followup["reconciliation"]["resolution"] = memo["text"]
-                except prompts.InvalidReply:
-                    pass  # Advisory only. The original objections are still mandatory.
-            self.plan = await self._read(
-                "draft", "lead", **context, draft=self.plan, objections=objections, objectionSources=sources,
-                **followup,
-            )
-            votes = [await self._read("review", role, n, **context, draft=self.plan)
-                     for role, n in self.reviewers]
-            objections, sources, self.previous_objections = self.coord.objections(votes, self.rotation.coverage)
+            if "votes" not in state:
+                inputs = dict(**context, draft=self.plan, objections=objections, objectionSources=sources,
+                              **discussion.followup())
+                if discussion.passes and discussion.passes % 3 == 0:
+                    # This advice cannot bypass a single reviewer.
+                    if "memo" not in state:
+                        try:
+                            state["memo"] = (await self._ask("reconcile", "lead", **inputs))["text"]
+                        except prompts.InvalidReply:
+                            state["memo"] = ""
+                        if self.resilient:
+                            self._checkpoint()
+                    if state["memo"]:
+                        inputs["reconciliation"]["resolution"] = state["memo"]
+                self.plan = await self._read("draft", "lead", **inputs)
+                state.pop("memo", None)
+                state.update(draft=self.plan, votes=[])
+                if self.resilient:
+                    self._checkpoint()
+            votes = state["votes"]
+            for role, n in self.reviewers[len(votes):]:
+                vote = await self._read("review", role, n, **context, draft=self.plan)
+                actor = self.rotation.coverage.get((role, n, "review"), n)
+                votes.append(dict(actor=actor, action=vote["action"],
+                                  text=vote["text"] if vote["action"] != "approve" else ""))
+                if self.resilient:
+                    self._checkpoint()
+            objections, sources, self.previous_objections = feedback(votes)
             discussion.note(objections)
             if not objections:
                 await self._brief("plan", attempt, discussion.brief_context(), self.plan["outline"])
@@ -794,23 +960,58 @@ class _Round:
                               plan=intro + prompts.plan_text(self.plan, self.config) + self.rotation.summary(),
                               proposal=_encode(self.plan))
                 return
-        # No majority override and no approval/notification for a disputed draft.
-        self._advance("internal_hold", running=0, remaining=self._remaining())
+            state.update(priorVotes=state.pop("votes"), discussion=discussion.snapshot())
+            if self.resilient:
+                self._checkpoint()
+            if attempt % decisions.PLAN_PASSES == 0:
+                if self.resilient:
+                    self._defer("discussion")
+                # Legacy sessions retain their original bounded behavior.
+                self._advance("internal_hold", running=0, remaining=self._remaining())
+                return
 
     async def _perform(self, worker, direction, work):
+        state = self.progress["execution"]
+        if pending := state.get("pending"):
+            # Check the actual files first, even if the previous process died
+            # between producing its final response and saving the cursor.
+            if pending["worker"] != worker:
+                raise RuntimeError("执行记录与分工不符，请检查任务")
+            inspected = await self._read("inspect", "lead", approved=self.plan,
+                                         interrupted=pending, work=_work_summary(work))
+            if inspected["action"] == "stop":
+                pending["lastStop"] = inspected["text"][:800]
+                self._defer("repair")
+            if inspected["action"] == "done":
+                work.append(dict(worker=worker, inspected=True, **inspected))
+                return ""
+            direction = "先检查当前工作区，只补做未完成部分，避免重复有副作用的操作。\n" + inspected["text"]
         for attempt in range(_MAX_CORRECTIONS + 1):
+            if self.resilient:
+                state["pending"] = dict(worker=worker, direction=direction)
+                self._checkpoint()
             answer = await self._ask("execute", "executor", worker, approved=self.plan,
                                      direction=direction, work=_work_summary(work))
             event = {"worker": worker, **answer}
             if actor := self.rotation.coverage.get(("executor", worker, "execute")):
                 event["acting"] = actor
             work.append(event)
+            del work[:-96]
             if answer["action"] == "done":
                 return ""
+            if self.resilient:
+                self._checkpoint()
             if attempt == _MAX_CORRECTIONS:
+                if self.resilient:
+                    self._defer("repair")
                 return "已达协调次数上限，执行仍受阻"
-            reply = await self._ask("resolve", "lead", approved=self.plan, work=_work_summary(work))
+            previous = pending.get("lastStop") if pending else None
+            reply = await self._read("resolve", "lead", approved=self.plan, work=_work_summary(work),
+                                     **({"recovery": dict(lastStop=previous)} if previous else {}))
             if reply["action"] == "stop":
+                if self.resilient:
+                    state["pending"]["lastStop"] = reply["text"][:800]
+                    self._defer("repair")
                 return reply["text"]
             direction = reply["text"]
 
@@ -834,13 +1035,31 @@ class _Round:
         return rows
 
     async def _execute(self):
-        work = []
-        for worker, direction in enumerate(self.plan["workers"], 1):
-            blocked = await self._perform(worker, direction, work)
-            if blocked:
-                break
-        discussion = decisions.Discussion()
-        for attempt in range(decisions.CHECK_PASSES):
+        state = self.progress.setdefault("execution", dict(next=1, work=[], checks=0))
+        work = state["work"]
+        blocked = ""
+        discussion = decisions.Discussion(state.get("discussion"))
+        while True:
+            # A rework target is separate from the forward cursor. Completing
+            # it must never cause subsequent workers to execute a second time.
+            while "repair" in state or state["next"] <= self.workers:
+                if "repair" in state:
+                    worker, direction = state["repair"]["worker"], state["repair"]["text"]
+                else:
+                    worker = state["next"]
+                    direction = self.plan["workers"][worker - 1]
+                if self.row["phase"] != "executing":
+                    self._advance("executing")
+                blocked = await self._perform(worker, direction, work)
+                if blocked:
+                    break
+                state.pop("pending", None)
+                if not state.pop("repair", None):
+                    state["next"] += 1
+                if self.resilient:
+                    # Bound long-running internal correction histories.
+                    del work[:-96]
+                    self._checkpoint()
             self._advance("verifying")
             candidate = await self.git.snapshot() if self.git and not blocked else None
             # Each verifier sees the same approved plan, never a peer's decision.
@@ -854,25 +1073,37 @@ class _Round:
             if reviewers != self.verifiers:
                 feedback["reviewDuties"] = self.verifiers
             passed = all(item.startswith("PASS ") for review in evidence for item in review)
-            discussion.note(item for review in evidence for item in review if item.startswith("FAIL "))
-            if blocked or passed or attempt == decisions.CHECK_PASSES - 1:
+            discussion.verification(evidence)
+            state.update(checks=discussion.passes, discussion=discussion.snapshot())
+            if self.resilient:
+                self._checkpoint()
+            if blocked or passed or (not self.resilient and discussion.passes >= decisions.CHECK_PASSES):
                 break
-            fix = await self._ask("rework", "lead", **feedback, **discussion.followup(),
-                                  executorCapabilities=self._rework_capabilities())
+            fix = await self._read("rework", "lead", **feedback, **discussion.followup(),
+                                   executorCapabilities=self._rework_capabilities(),
+                                   **({"recovery": state["recovery"]} if "recovery" in state else {}))
             if fix["action"] == "stop":
+                if self.resilient:
+                    state["recovery"] = dict(lastStop=fix["text"][:800])
+                    self._defer("repair")
                 blocked = fix["text"]
                 break
+            state.pop("recovery", None)
+            state["repair"] = fix
+            if self.resilient:
+                self._checkpoint()
+                if discussion.passes % decisions.CHECK_PASSES == 0:
+                    self._defer("repair")
             self._advance("executing")
             team_progress.queue_checks(self.engine._db, self.row)
-            blocked = await self._perform(fix["worker"], fix["text"], work)
         if not passed and not blocked:
             if self.git:
                 self.git.save(status="blocked", passed=False, error="复核未通过，本轮代码保留在任务目录")
             self._advance("internal_hold", running=0, remaining=self._remaining())
             return
-        summary = await self._ask("report", "lead", **feedback, blocked=blocked)
+        summary = await self._read("report", "lead", **feedback, blocked=blocked)
         if not blocked and passed:
-            await self._brief("result", attempt + 1, discussion.brief_context(), summary["text"])
+            await self._brief("result", discussion.passes, discussion.brief_context(), summary["text"])
         verdict = "执行受阻" if blocked else "验收通过"
         lines = [verdict, summary["text"]]
         if blocked:

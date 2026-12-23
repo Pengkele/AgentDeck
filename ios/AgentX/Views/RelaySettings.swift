@@ -3,7 +3,7 @@ import SwiftUI
 /// A Windows heartbeat proves that the computer reached the relay. Only an
 /// authenticated state read on the phone proves the complete route.
 enum RelayReadiness: Equatable {
-    case disabled, settingUp, testing, needsComputer, needsPhone, disconnected
+    case disabled, settingUp, testing, needsComputer, needsPhone, disconnected, reconnecting
     case computerConnecting, computerOffline, untested, failed, verified
 
     static func resolve(
@@ -29,6 +29,7 @@ enum RelayReadiness: Equatable {
         case .needsComputer: return "电脑未开通外网"
         case .needsPhone: return "iPhone 尚未授权"
         case .disconnected: return "外网连接中断"
+        case .reconnecting: return "正在恢复连接"
         case .computerConnecting: return "电脑正在连接中继"
         case .computerOffline: return "电脑中继已断开"
         case .untested: return "外网待验证"
@@ -52,7 +53,7 @@ enum RelayReadiness: Equatable {
         switch self {
         case .verified: return AXPalette.success
         case .disabled: return AXPalette.muted
-        case .testing, .settingUp, .untested, .computerConnecting: return AXPalette.accent
+        case .testing, .settingUp, .untested, .computerConnecting, .reconnecting: return AXPalette.accent
         default: return AXPalette.caution
         }
     }
@@ -77,6 +78,7 @@ struct RelayEvidence {
     let site: RelayCheck?
     let stream: RelayCheck?
     let lastSync: Date?
+    var reconnecting = false
 
     private var streamPassed: Bool {
         guard !optedOut, streamAllowed, let stream, stream.success else { return false }
@@ -113,6 +115,7 @@ struct RelayEvidence {
     var readiness: RelayReadiness {
         if checking { return siteAllowed || streamAllowed ? .testing : .settingUp }
         if optedOut { return .disabled }
+        if reconnecting && !online && (streamAllowed || siteAllowed) { return .reconnecting }
         if streamAllowed {
             guard online else { return .disconnected }
             if streamPassed || sitePassed { return .verified }
@@ -145,7 +148,8 @@ extension AgentStore {
         return RelayEvidence(
             remote: snapshots[id]?.remote, siteAllowed: hasRelay(id), streamAllowed: backup,
             optedOut: relayOptedOut(id), online: onlineIDs.contains(id), checking: checkingRelay.contains(id),
-            site: siteChecks[id] ?? legacy, stream: streamChecks[id], lastSync: lastSync[id]
+            site: siteChecks[id] ?? legacy, stream: streamChecks[id], lastSync: lastSync[id],
+            reconnecting: reconnecting(id)
         )
     }
 

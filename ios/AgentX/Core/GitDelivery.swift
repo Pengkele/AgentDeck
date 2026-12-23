@@ -2,6 +2,7 @@ import Foundation
 
 extension WorkItem {
     var decisionAction: String? {
+        if currentRecovery != nil { return canResume ? "resume" : nil }
         switch phase {
         case "failed": return "retry"
         case "delivery_failed":
@@ -17,6 +18,34 @@ extension WorkItem {
             return "accept"
         default: return nil
         }
+    }
+
+    var decisionTitle: String? {
+        switch decisionAction {
+        case "resume": return currentRecovery?.needsTime == true ? "续时并继续" : "继续原任务"
+        case "retry": return "重新拟案"
+        case "retryGit": return delivery?.retry == "merging" ? "重试合并" : "重试交付"
+        case "approve", "approveGit": return "批准执行"
+        case "mergeGit": return "验收并合并 dev"
+        case "accept", "acceptGit": return "验收完成"
+        default: return nil
+        }
+    }
+
+    var canRequestRevision: Bool {
+        phase == "awaiting_plan" || phase == "awaiting_result"
+    }
+
+    var missingDecisionText: Bool {
+        switch decisionAction {
+        case "resume", "retry": return false
+        case "approve", "approveGit": return plan.trimmed.isEmpty
+        default: return report.trimmed.isEmpty
+        }
+    }
+
+    var canCancel: Bool {
+        !closed && !["delivering", "merging"].contains(phase)
     }
 }
 

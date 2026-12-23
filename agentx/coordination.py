@@ -10,7 +10,7 @@ _INPUTS = {
     "survey": ("recent",),
     "screen": ("idea",),
     "review": ("workerCount", "executors", "budgetMinutes", "priorRound", "draft"),
-    "verify": ("approved", "work"),
+    "verify": ("approved", "work", "checkNumbers"),
 }
 
 

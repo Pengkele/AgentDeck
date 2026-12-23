@@ -18,22 +18,25 @@ Config { lead:Binding, supervisors:[Binding], executors:[Binding], scout:Binding
 GitPolicy { repository:String, mode:String }
 Schedule { unit:String, every:Int }
 Binding { harness:String, model:String, effort:String, title:String?, instructions:String? }
-Task { id:String, projectId:String, goal:String, phase:String, plan:String, report:String, revision:Int, updatedAt:Int, createdAt:Int, round:Int,
+Task { id:String, projectId:String, goal:String, phase:String, plan:String, report:String, revision:Int, updatedAt:Int, createdAt:Int, round:Int, recovery:Recovery?,
        activity:Activity?, tokens:Int?, tokenBreakdown:[TaskTokenUsage]?, delivery:GitDelivery?, brief:Brief?, reviewPass:Int? }
 Brief { stage:String, headline:String, tradeoff:String, risk:String, passes:Int }
 GitDelivery {repository:String, mode:String, status:String?, branch:String?, base:String?, commit:String?,
              pushed:String?, pr:Int?, merged:String?, title:String?, files:Int?, paths:[String]?, checks:Int?,
              additions:Int?, deletions:Int?, passed:Bool?, error:String?, retry:String?, workspace:String?}
+Recovery {stage:String, reason:String, retryAt:Int?, canResume:Bool, needsTime:Bool}
 Activity {role:String, number:Int, count:Int, title:String, harness:String, step:String, round:Int, startedAt:Int, nickname:String?, assignedNumber:Int?}
 TaskTokenUsage {role:String, number:Int, harness:String, model:String, tokens:Int, calls:Int, nickname:String?}
 Usage { harness:String, label:String, usedPercent:Double?, resetsAt:Int?, tokens:Int?, cost:Double?, detail:String }
 ```
 
-harness 为 codex、claude 或 agy，model 或 effort 空字符串为跟随本机默认。可选择本机已有模型，兼容自定义 API 别名。minutes 1–1440，unit 为 off、hour、day、week 或 month，every 1–99。usage 用量为 0–100 已用百分比，cost 为美元。phase 为 research、planning、awaiting_plan、executing、verifying、awaiting_result、delivering、merging、delivery_failed、internal_hold、completed、cancelled、failed。相同项目只允许一个未结任务。
+harness 为 codex、claude 或 agy，model 或 effort 空字符串为跟随本机默认。可选择本机已有模型，兼容自定义 API 别名。minutes 1–1440，unit 为 off、hour、day、week 或 month，every 1–99。usage 用量为 0–100 已用百分比，cost 为美元。phase 为 research、planning、awaiting_plan、executing、verifying、awaiting_result、delivering、merging、delivery_failed、recovering、internal_hold、completed、cancelled、failed。相同项目只允许一个未结任务。
 
 teamVersion 从 3 起支持单个 interpreter。省略时 Windows 为新任务和新轮次复制负责人绑定中的工具、模型、强度。旧手机不能覆盖已保存的翻译员配置。成员明细的可选 costume 为非负整数，低四位表示形象，12–15 回退到岗位动物，其他位区分配色和符号。昵称仅用于展示，旧任务中的系统接替标识会在读取时同步映射。
 
-reviewPass 为当前内审次数。brief 按任务和轮次独立保存，stage 为 plan 或 result，只在相符阶段返回，不能触发决策。internal_hold 不进入待办决策计数，只允许 cancel 或带意见的 revise。ax_decisions 附表不改变核心库版本。
+reviewPass 为当前内审次数。brief 按任务和轮次独立保存，stage 为 plan 或 result，只在相符阶段返回，不能触发决策。ax_decisions 和 ax_resume 附表不改变核心库版本。
+
+2.2.2 起，recovering 表示自动等待，不触发决定通知。recovery.stage 是被中断的阶段，retryAt 为下次尝试的 Unix 秒数。仅 canResume 为真时允许 resume，保留原任务、轮次、配置和批准权限。needsTime 为真时该操作另追加本轮配置的工作时长。服务从本机记录确定进度，手机不能指定执行席位、跳过审批或改变交付范围。旧版 internal_hold 没有 recovery 时沿用 cancel 和带意见的 revise。activity.step 可为 inspect，表示负责人在中断后只读核对已有改动。
 
 teamVersion 为 2 及以上时，lead、scout 各为首位，coLeads 和 additionalScouts 各 0–31 人。executors 和 supervisors 各 1–32 人，acceptors 为 0–32 人，空数组沿用监督人验收。保存时显式提交三个新数组。title 最长 40 个 Unicode 码点，instructions 最长 1000 个。未声明支持新版团队时，手机保留旧格式与 1–8 名执行、1–4 名监督的限制。配置写入上限 2 MiB。
 
@@ -73,7 +76,7 @@ Windows 2.1.2 沿用 protocolVersion 1 和 teamVersion 2。接替时，activity.
 
 - PUT /v1/projects/{projectId}/config 请求体直接是 Config。
 - POST /v1/projects/{projectId}/tasks 请求体 {goal:String}。
-- POST /v1/tasks/{taskId}/decision 请求体 {revision:Int,action:String,note:String}。awaiting_plan 用 approve、revise，awaiting_result 用 accept、revise，failed 用 retry。未完结的任务可 cancel。revise 必须有意见。
+- POST /v1/tasks/{taskId}/decision 请求体 {revision:Int,action:String,note:String}。awaiting_plan 用 approve、revise，awaiting_result 用 accept、revise，可恢复的任务用 resume。旧版 failed 仍支持 retry 重新拟案。未完结的任务可 cancel。revise 必须有意见。
 - POST /v1/refresh 请求体 {}，重新扫描设备，用于手动刷新。
 - DELETE /v1/pair 解绑当前手机，撤销令牌。
 
