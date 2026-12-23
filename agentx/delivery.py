@@ -80,7 +80,8 @@ class Delivery:
         self.option = json.loads(row["config"])["gitDelivery"]
         self.mode = self.option["mode"]
         self.state = read(engine._db, self.key)
-        folder = self.state.get("folder") if "base" in self.state else uuid4().hex[:12]
+        reuse = "base" in self.state or self.state.get("fetching")
+        folder = self.state.get("folder") if reuse else uuid4().hex[:12]
         self.area = engine._path.resolve().parent / "git" / (self.key + "-" + folder)
         self.tree = self.area / "work"
         self.meta = self.area / "meta"
@@ -122,19 +123,24 @@ class Delivery:
             self.guard()
             self.save(status="planning", error="", passed=False)
             return
-        # An interrupted initial checkout has no executor changes. Keep it
-        # intact and use a fresh directory on a later planning attempt.
-        parent = self.area.parent
-        parent.mkdir(exist_ok=True, parents=True)
-        if discovery._local(parent) != parent:
-            raise GitError("任务目录不可用")
-        if self.area.exists():
-            raise GitError("任务副本目录已被占用，请重新拟案")
-        self.save(status="preparing", option=self.option, branch=f"agentx/{self.key}",
-                  folder=self.area.name.rsplit("-", 1)[1])
-        self.area.mkdir()
-        await command(self.area, "init", "--quiet", "--initial-branch=dev",
-                      f"--separate-git-dir={self.meta}", str(self.tree))
+        # Reuse a guarded but still empty checkout during an extended outage.
+        # Interrupted init/checkout operations get a fresh directory instead.
+        if not self.state.get("fetching"):
+            parent = self.area.parent
+            parent.mkdir(exist_ok=True, parents=True)
+            if discovery._local(parent) != parent:
+                raise GitError("任务目录不可用")
+            if self.area.exists():
+                raise GitError("任务副本目录已被占用，请重新拟案")
+            self.save(status="preparing", option=self.option, branch=f"agentx/{self.key}",
+                      folder=self.area.name.rsplit("-", 1)[1])
+            self.area.mkdir()
+            await command(self.area, "init", "--quiet", "--initial-branch=dev",
+                          f"--separate-git-dir={self.meta}", str(self.tree))
+            self.save(fetching=True, identity=discovery.project_id(self.tree),
+                      metadata=discovery.project_id(self.meta), pointer=_hash(self.tree / ".git"),
+                      config=_hash(self.meta / "config"))
+        self.guard()
         await self.host.check_route(self.tree)
         for attempt in range(3):
             try:
@@ -146,10 +152,9 @@ class Delivery:
                     raise
                 await asyncio.sleep(2 ** attempt)
         base = _sha(await self.git("rev-parse", "refs/heads/base-dev"))
+        self.save(fetching=False)
         await self.git("checkout", "--quiet", "--detach", base)
-        self.save(status="planning", base=base, identity=discovery.project_id(self.tree),
-                  metadata=discovery.project_id(self.meta), pointer=_hash(self.tree / ".git"),
-                  config=_hash(self.meta / "config"), error="", workspace=str(self.tree))
+        self.save(status="planning", base=base, error="", workspace=str(self.tree))
         self.guard()
 
     def description(self):
@@ -161,7 +166,19 @@ class Delivery:
         self.guard()
         branch = self.state["branch"]
         if await self.git("rev-parse", "--abbrev-ref", "HEAD") == "HEAD":
-            await self.git("switch", "--quiet", "-c", branch, self.state["base"])
+            # A crash can leave the ref created but HEAD still detached. Only
+            # adopt that ref at the original base, never reset a changed tip.
+            base = self.state["base"]
+            if (self.state.get("status") != "planning" or self.state.get("commit")
+                    or await self.git("rev-parse", "HEAD") != base):
+                raise GitError("任务分支或提交已被改动，请检查工作区")
+            tip = await self.git("for-each-ref", "--format=%(objectname)", "refs/heads/" + branch)
+            if not tip:
+                await self.git("switch", "--quiet", "-c", branch, base)
+            elif tip == base:
+                await self.git("switch", "--quiet", branch)
+            else:
+                raise GitError("任务分支已被占用，未覆盖任何提交")
         await self.head()
         self.save(status="working", error="", retry="", passed=False)
 
@@ -174,14 +191,18 @@ class Delivery:
             raise GitError("任务分支或提交已被改动，请检查工作区")
         return head
 
-    async def snapshot(self):
+    async def snapshot(self, *, pending=False):
         # A separate index ignores the agent's staging choices and never
-        # changes the user's index. Compare this tree before and after review.
-        head = await self.head()
-        index = self.area / "review.index"
-        await self.git("read-tree", head, index=index)
-        await self.git("add", "--all", "--", ".", index=index)
-        return _sha(await self.git("write-tree", index=index))
+        # changes the user's index. A unique file also isolates stale locks
+        # left by a previous process that died during git add.
+        head = await self.head(pending=pending)
+        index = self.area / f"review-{uuid4().hex}.index"
+        try:
+            await self.git("read-tree", head, index=index)
+            await self.git("add", "--all", "--", ".", index=index)
+            return _sha(await self.git("write-tree", index=index))
+        finally:
+            index.unlink(missing_ok=True)
 
     async def reviewed(self, tree, title, checks):
         if await self.snapshot() != tree:
@@ -218,7 +239,9 @@ class Delivery:
     async def _commit(self):
         s = self.state
         head = await self.head(pending=True)
-        if head != s.get("pending") and await self.snapshot() != s["tree"]:
+        # update-ref may have succeeded before its receipt was recorded.
+        # Reuse the persisted commit, but never ignore intervening edits.
+        if await self.snapshot(pending=True) != s["tree"]:
             raise GitError("已审核的文件发生变化，已停止提交")
         if not s.get("pending"):
             if await self.git("rev-parse", f"{head}^{{tree}}") == s["tree"]:
@@ -274,6 +297,17 @@ class Delivery:
             self.guard()
             if not self.state.get("passed") or not self.state.get("tree"):
                 raise GitError("缺少本轮验证记录")
+            # The delivery receipt and the engine phase are separate database
+            # writes. A restart between them must not reissue a completed
+            # operation, even when GitHub is unreachable after the restart.
+            final = ("merged" if merge else
+                     {"commit": "committed", "push": "pushed", "pr": "open", "merge": "open"}[self.mode])
+            if (self.state.get("status") == final and self.state.get("commit")
+                    and (self.mode == "commit" or self.state.get("pushed") == self.state["commit"])
+                    and (self.mode not in ("pr", "merge") or self.state.get("pr"))
+                    and (not merge or (self.mode == "merge" and self.state.get("merged")))):
+                self.save(error="", retry="")
+                return
             try:
                 if merge:
                     if (self.mode != "merge" or not self.state.get("pr")
@@ -286,7 +320,7 @@ class Delivery:
                     self.save(error="", retry="")
                 return
             except Transient:
+                self.save(status="reconnecting")
                 if attempt == 2:
                     raise
-                self.save(status="reconnecting")
                 await asyncio.sleep(2 ** attempt)

@@ -1,4 +1,4 @@
 """AgentX host service."""
 
-__version__ = "2.2.1"
+__version__ = "2.2.2"
 PROTOCOL = 1

@@ -24,6 +24,10 @@ class Transient(GitError):
     pass
 
 
+class _CheckPull(GitError):
+    """Creation was rejected, possibly because a previous POST succeeded."""
+
+
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 SHA = re.compile(r"[0-9a-f]{40}")
 MODES = {"commit": "仅提交到本机任务分支", "push": "提交并推送任务分支",
@@ -93,6 +97,27 @@ def _environment():
     return env
 
 
+def _git_failure(reason, remote):
+    lower = reason.lower()
+    # Match actual HTTP diagnostics only. Object IDs and task branch names
+    # can contain "401" or "403" even when a push merely lost its response.
+    status = re.search(rb"(?:returned error:|http(?:/[\d.]+)?|status(?: code)?[=:]?)\s*([45]\d\d)\b", lower)
+    code = int(status[1]) if status else None
+    if code in (401, 403) or any(key in lower for key in (
+            b"authentication", b"credentials", b"permission denied", b"username", b"access denied", b"password")):
+        return GitError("GitHub 授权不可用，请检查 Windows Git 登录及仓库写入权限")
+    if b"couldn't find remote ref" in lower:
+        return GitError("请先在 GitHub 仓库创建 dev 分支")
+    if any(key in lower for key in (b"rejected", b"non-fast-forward", b"protected branch")):
+        return GitError("远端分支已变化或受保护，已停止推送")
+    if remote and (code in (408, 429, 500, 502, 503, 504) or any(key in lower for key in (
+            b"timed out", b"could not resolve", b"connection", b"recv failure", b"send failure",
+            b"failed to connect", b"remote end hung up", b"unexpected disconnect", b"early eof",
+            b"network is unreachable", b"stream was not closed cleanly", b"empty reply from server"))):
+        return Transient("GitHub 连接中断，将核对远端进度")
+    return GitError("Git 操作未完成，请检查分支、访问权限和磁盘空间")
+
+
 async def command(cwd, *args, data=None, remote=False, index=None, timeout=50):
     """Never send stderr to the UI. Git diagnostics can contain credentials."""
     env = _environment()
@@ -126,18 +151,7 @@ async def command(cwd, *args, data=None, remote=False, index=None, timeout=50):
     except OSError:
         raise GitError("无法启动 Git 或访问任务目录") from None
     if proc.returncode:
-        lower = reason.lower()
-        if any(key in lower for key in (b"authentication", b"credentials", b"permission denied",
-                                        b"username", b"403", b"401", b"access denied", b"password")):
-            raise GitError("GitHub 授权不可用，请检查 Windows Git 登录及仓库写入权限")
-        if b"couldn't find remote ref" in lower:
-            raise GitError("请先在 GitHub 仓库创建 dev 分支")
-        if any(key in lower for key in (b"rejected", b"non-fast-forward", b"protected branch")):
-            raise GitError("远端分支已变化或受保护，已停止推送")
-        if remote and any(key in lower for key in (
-                b"timed out", b"could not resolve", b"connection", b"502", b"503", b"504", b"recv failure")):
-            raise Transient("GitHub 连接中断，将核对远端进度")
-        raise GitError("Git 操作未完成，请检查分支、访问权限和磁盘空间")
+        raise _git_failure(reason, remote)
     try:
         return result.decode("utf-8").rstrip("\r\n")
     except UnicodeError:
@@ -187,10 +201,15 @@ class GitHub:
                                              cookie_jar=aiohttp.DummyCookieJar()) as client:
                 async with client.request(method, url, allow_redirects=False,
                                           headers=headers, proxy=proxy, **kwargs) as response:
+                    if response.status == 403 and (response.headers.get("X-RateLimit-Remaining") == "0"
+                                                   or response.headers.get("Retry-After")):
+                        raise Transient("GitHub 请求暂时受限，稍后核对进度")
                     if response.status in (401, 403, 404):
                         raise GitError("GitHub 无法访问该 PR，请检查仓库、PR 权限及分支保护")
                     if response.status in (408, 429) or response.status >= 500:
                         raise Transient("GitHub 暂时不可用，稍后重试")
+                    if response.status == 422 and method == "POST":
+                        raise _CheckPull("GitHub 拒绝创建 PR，请检查分支和仓库策略")
                     if response.status not in (200, 201):
                         raise GitError("GitHub 拒绝操作，请检查 PR 冲突、审核要求及 CI 结果")
                     return await response.json()
@@ -217,14 +236,27 @@ class GitHub:
         if number := state.get("pr"):
             item = await self.request("GET", f"/{number}")
         else:
-            matches = await self.request("GET", "", params={
-                "head": self.name.split("/")[0] + ":" + state["branch"], "state": "all"})
-            if not isinstance(matches, list) or len(matches) > 1:
-                raise GitError("无法唯一确认任务的 PR")
-            # A lost create acknowledgement is recovered by the lookup above.
-            item = matches[0] if matches else await self.request("POST", "", json={
-                "title": state["title"], "head": state["branch"], "base": "dev",
-                "body": "AgentX 自动交付。变更与检查结果见本分支提交记录，合并由用户决定。"})
+            async def lookup():
+                matches = await self.request("GET", "", params={
+                    "head": self.name.split("/")[0] + ":" + state["branch"], "state": "all"})
+                if not isinstance(matches, list) or len(matches) > 1:
+                    raise GitError("无法唯一确认任务的 PR")
+                return matches[0] if matches else None
+
+            item = await lookup()
+            if item is None:
+                try:
+                    item = await self.request("POST", "", json={
+                        "title": state["title"], "head": state["branch"], "base": "dev",
+                        "body": "AgentX 自动交付。变更与检查结果见本分支提交记录，合并由用户决定。"})
+                except _CheckPull:
+                    # A stale lookup following a lost acknowledgement can race
+                    # with a successful create. Only adopt the exact same PR.
+                    item = await lookup()
+                    if item is None:
+                        raise
+                if not isinstance(item, dict) or not item.get("number"):
+                    raise Transient("未收到创建 PR 的回执，将先核对远端进度")
         number = self.check(item, state)
         if item.get("state") != "open" or item["base"].get("sha") != state["base"]:
             raise GitError("PR 已关闭或 dev 已更新，请核对后重新拟案")
@@ -239,11 +271,15 @@ class GitHub:
             if (item.get("state") != "open" or item.get("draft") or item.get("mergeable") is False
                     or item["base"].get("sha") != state["base"]):
                 raise GitError("PR 已关闭、存在冲突或 dev 已更新，已停止合并")
+            if "mergeable" in item and item["mergeable"] is None:
+                raise Transient("GitHub 正在计算 PR 合并状态")
             result = await self.request("PUT", f"/{number}/merge",
                                         json={"sha": state["commit"], "merge_method": "merge"})
-            if not isinstance(result, dict) or result.get("merged") is not True:
+            if not isinstance(result, dict) or "merged" not in result:
+                raise Transient("未收到合并回执，将先核对 PR 状态")
+            if result["merged"] is not True:
                 raise GitError("GitHub 尚未确认合并")
             sha = result.get("sha")
         if not isinstance(sha, str) or not SHA.fullmatch(sha):
-            raise GitError("缺少合并提交记录，请重试核对")
+            raise Transient("缺少合并提交记录，将先核对 PR 状态")
         return sha

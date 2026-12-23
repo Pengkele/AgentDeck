@@ -8,6 +8,13 @@ ROLES = {"lead": "负责人", "scout": "调研员", "supervisor": "监督人",
 REASONS = {"quota": "额度或频率受限", "connection": "连接失败"}
 
 
+class Exhausted(RuntimeError):
+    def __init__(self, role, causes):
+        reasons = "、".join(dict.fromkeys(REASONS[cause] for cause in causes))
+        self.kind = "connection" if "connection" in causes else "quota"
+        super().__init__(f"{ROLES[role]}{reasons}，本轮没有可接手的同岗位成员")
+
+
 def install(db):
     # Independent of the workflow schema. Rollback readers ignore this ledger.
     # Only failures and completed substitutions are stored, never CLI content.
@@ -59,9 +66,7 @@ class Rotation:
         current = self.coverage.get((role, seat, step), seat)
         available = [n for n in range(1, len(group) + 1) if (role, n) not in self.unavailable]
         if not available:
-            reasons = "、".join(dict.fromkeys(REASONS[cause] for (r, _), cause in self.unavailable.items()
-                                              if r == role))
-            raise RuntimeError(f"{ROLES[role]}{reasons}，本轮没有可接手的同岗位成员")
+            raise Exhausted(role, [cause for (r, _), cause in self.unavailable.items() if r == role])
         if current in available:
             return current
 
